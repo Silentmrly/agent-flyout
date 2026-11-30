@@ -1,0 +1,59 @@
+{
+  "name": "agent-flyout",
+  "version": "0.1.0",
+  "description": "Windows 11 Acrylic floating HUD for Claude, Codex, Antigravity, and DSH quota monitoring and cross-agent MCP collaboration.",
+  "main": "dist/main/main/index.js",
+  "private": true,
+  "scripts": {
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:renderer": "vite build",
+    "build": "pnpm run build:main && pnpm run build:renderer",
+    "dev:renderer": "vite",
+    "start": "electron .",
+    "test": "vitest run",
+    "package:win": "pnpm run build && electron-builder --win portable dir"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "smol-toml": "^1.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0",
+    "vitest": "^3.0.0"
+  },
+  "build": {
+    "appId": "com.local.agent-flyout",
+    "productName": "Agent Flyout",
+    "asar": false,
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "scripts/win32-bridge.ps1",
+      "scripts/mcp-server.mjs",
+      "scripts/hook-relay.mjs",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        "portable",
+        "dir"
+      ]
+    },
+    "portable": {
+      "artifactName": "Agent-Flyout-${version}-Portable.exe",
+      "unpackDirName": "AgentFlyoutRuntime"
+    }
+  }
+}
