@@ -374,6 +374,21 @@ export class AppDatabase {
     return this.cache.messages.filter(m => m.channelId === channelId).slice(-limit);
   }
 
+  /**
+   * Highest autoTurnCount recorded for a collaboration chain, or null when the
+   * chain has no stored messages. Used by the hub to derive turn counts on the
+   * server side instead of trusting what an agent sends.
+   */
+  getChainMaxTurn(chainId: string): number | null {
+    let max: number | null = null;
+    for (const m of this.cache.messages) {
+      if (m.chainId !== chainId) continue;
+      const turn = Number(m.autoTurnCount) || 0;
+      if (max === null || turn > max) max = turn;
+    }
+    return max;
+  }
+
   appendMessage(msg: CollabMessage): CollabMessage {
     this.cache.messages.push(msg);
     if (this.cache.messages.length > 500) {
