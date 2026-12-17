@@ -1,24 +1,13 @@
 import React, { useState } from 'react';
+import { formatCountdown, formatRelativeAge, isSnapshotStale } from '../../../shared/format';
 import { getVisibleAgentIds, resolveQuotaRings } from '../../../shared/quotaRings';
 import type { AgentQuotaSnapshot, DailyTokenStat, QuotaWindow } from '../../../shared/types';
 import { AGENT_BRAND_COLORS, AgentBadgeTile } from '../../components/AgentIcon';
 import { formatCny, isBalanceAgent } from '../../components/balance';
 import { UiIcon } from '../../components/UiPrimitives';
 import { useCountUp } from '../../components/useCountUp';
+import { useNow } from '../../components/useNow';
 import { registerWidgetModule, type WidgetModuleProps } from '../registry';
-
-function formatCountdown(resetsAtMs: number | null): string {
-  if (!resetsAtMs) return '';
-  const diff = resetsAtMs - Date.now();
-  if (diff <= 0) return '即将重置';
-  const totalMin = Math.floor(diff / 60_000);
-  const days = Math.floor(totalMin / 1440);
-  const hours = Math.floor((totalMin % 1440) / 60);
-  const mins = totalMin % 60;
-  if (days > 0) return `${days}天${hours}h`;
-  if (hours > 0) return `${hours}h${mins}m`;
-  return `${mins}m`;
-}
 
 function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -61,7 +50,7 @@ function windowLayer(w: QuotaWindow, rings: ReturnType<typeof resolveQuotaRings>
   return null;
 }
 
-function AgentCard({ snap }: { snap: AgentQuotaSnapshot }) {
+function AgentCard({ snap, now }: { snap: AgentQuotaSnapshot; now: number }) {
   const [expandedPools, setExpandedPools] = useState(false);
   const bottleneck = snap.bottleneckPercent;
   const visibleWindows = expandedPools ? snap.windows : snap.windows.slice(0, 2);
@@ -99,6 +88,9 @@ function AgentCard({ snap }: { snap: AgentQuotaSnapshot }) {
           ? '同步中'
           : '离线';
 
+  const updatedAgo = formatRelativeAge(snap.lastUpdatedMs, now);
+  const stale = isSnapshotStale(snap.lastUpdatedMs, now);
+
   const sourceDot =
     snap.dataSource === 'official'
       ? 'official'
@@ -127,7 +119,13 @@ function AgentCard({ snap }: { snap: AgentQuotaSnapshot }) {
             <div className="agent-meta">
               <span>{balanceMode ? 'DeepSeek 预付费' : snap.planLabel || '默认配额计划'}</span>
               <span className={`source-dot ${sourceDot}`} />
-              <span>{sourceLabel}</span>
+              <span
+                className={stale ? 'stale-text' : undefined}
+                title={snap.lastUpdatedMs ? `数据更新于 ${new Date(snap.lastUpdatedMs).toLocaleString('zh-CN', { hour12: false })}` : undefined}
+              >
+                {sourceLabel}
+                {updatedAgo ? ` · ${updatedAgo}` : ''}
+              </span>
             </div>
           </div>
         </div>
@@ -162,7 +160,7 @@ function AgentCard({ snap }: { snap: AgentQuotaSnapshot }) {
             const layer = windowLayer(w, rings);
             const fillClass =
               w.remainingPercent < 15 ? 'danger' : w.remainingPercent < 35 ? 'warn' : layer === 'inner' ? 'inner' : '';
-            const resetStr = formatCountdown(w.resetsAtMs);
+            const resetStr = formatCountdown(w.resetsAtMs, now);
             return (
               <div key={w.id} className="quota-row">
                 <div className="quota-row-head">
@@ -237,14 +235,46 @@ function AgentCard({ snap }: { snap: AgentQuotaSnapshot }) {
   );
 }
 
+const MAX_SESSIONS_SHOWN = 6;
+
+/** "前置窗口" button that tells you when the window could not be found instead of silently doing nothing. */
+function FocusButton({ onFocus }: { onFocus: () => Promise<boolean> }) {
+  const [result, setResult] = useState<'idle' | 'busy' | 'missing'>('idle');
+  React.useEffect(() => {
+    if (result !== 'missing') return;
+    const t = window.setTimeout(() => setResult('idle'), 2500);
+    return () => window.clearTimeout(t);
+  }, [result]);
+  return (
+    <button
+      className={`btn sm ${result === 'missing' ? 'danger' : ''}`}
+      disabled={result === 'busy'}
+      title={result === 'missing' ? '没找到这个窗口，可能已关闭' : '把这个会话的窗口切到最前'}
+      onClick={async () => {
+        setResult('busy');
+        let ok = false;
+        try {
+          ok = await onFocus();
+        } catch {
+          ok = false;
+        }
+        setResult(ok ? 'idle' : 'missing');
+      }}
+    >
+      {result === 'missing' ? '未找到窗口' : '前置窗口'}
+    </button>
+  );
+}
+
 const OverviewModule: React.FC<WidgetModuleProps> = ({ state }) => {
+  const now = useNow();
   const agents = getVisibleAgentIds(state.settings);
   const visibleSessions = state.sessions.filter(s => Boolean(state.settings.enabledAgents?.[s.agent] ?? true));
 
   return (
     <div className="stagger" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
       {agents.map(id => (
-        <AgentCard key={id} snap={state.snapshots[id]} />
+        <AgentCard key={id} snap={state.snapshots[id]} now={now} />
       ))}
 
       <div className="card">
@@ -256,7 +286,7 @@ const OverviewModule: React.FC<WidgetModuleProps> = ({ state }) => {
           <div className="empty-state">暂未检测到运行中的 Agent 窗口或会话。</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {visibleSessions.slice(0, 6).map(s => (
+            {visibleSessions.slice(0, MAX_SESSIONS_SHOWN).map(s => (
               <div key={s.id} className="recessed-box row-between session-row" style={{ fontSize: 11 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                   <AgentBadgeTile agent={s.agent} size={24} />
@@ -275,21 +305,23 @@ const OverviewModule: React.FC<WidgetModuleProps> = ({ state }) => {
                   >
                     {s.status === 'waiting_approval' ? '待审批' : s.status === 'running' ? '运行中' : '就绪'}
                   </span>
-                  <button
-                    className="btn sm"
-                    onClick={() =>
-                      void window.agentFlyout.focusWindow({
+                  <FocusButton
+                    onFocus={() =>
+                      window.agentFlyout.focusWindow({
                         hwnd: s.hwnd,
                         agent: s.agent,
                         workspacePath: s.workspacePath
                       })
                     }
-                  >
-                    前置窗口
-                  </button>
+                  />
                 </div>
               </div>
             ))}
+            {visibleSessions.length > MAX_SESSIONS_SHOWN && (
+              <div className="muted" style={{ fontSize: 10.5, paddingLeft: 2 }}>
+                另有 {visibleSessions.length - MAX_SESSIONS_SHOWN} 个会话未显示
+              </div>
+            )}
           </div>
         )}
       </div>

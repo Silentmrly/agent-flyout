@@ -207,6 +207,41 @@ export const ConfirmIconButton: React.FC<{
   );
 };
 
+/** Text-button version of ConfirmIconButton: first click arms, second click within 3s runs. */
+export const ConfirmButton: React.FC<{
+  label: string;
+  confirmLabel: string;
+  title?: string;
+  className?: string;
+  onConfirm: () => void | Promise<unknown>;
+  disabled?: boolean;
+}> = ({ label, confirmLabel, title, className = '', onConfirm, disabled }) => {
+  const [armed, setArmed] = React.useState(false);
+  React.useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 3000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={`btn sm ${className} ${armed ? 'danger' : ''}`}
+      disabled={disabled}
+      title={armed ? '3 秒内再次点击确认' : title}
+      onClick={() => {
+        if (!armed) {
+          setArmed(true);
+          return;
+        }
+        setArmed(false);
+        void onConfirm();
+      }}
+    >
+      {armed ? confirmLabel : label}
+    </button>
+  );
+};
+
 interface ToggleSwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;

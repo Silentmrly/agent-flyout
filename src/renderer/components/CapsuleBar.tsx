@@ -1,9 +1,11 @@
 import React, { useEffect, useRef } from 'react';
+import { formatCountdown, formatRelativeAge } from '../../shared/format';
 import { getVisibleAgentIds, resolveQuotaRings } from '../../shared/quotaRings';
 import type { AgentQuotaSnapshot, FullStatePayload } from '../../shared/types';
 import { AgentIcon } from './AgentIcon';
 import { AlertBubble } from './AlertBubble';
 import { useCountUp } from './useCountUp';
+import { useNow } from './useNow';
 import { formatCny, isBalanceAgent } from './balance';
 
 interface Props {
@@ -63,7 +65,12 @@ function RingArc({
   );
 }
 
-function MiniQuotaRing({ snap, index }: { snap: AgentQuotaSnapshot; index: number }) {
+function resetSuffix(resetsAtMs: number | null, now: number): string {
+  const s = formatCountdown(resetsAtMs, now);
+  return s ? `，${s}后重置` : '';
+}
+
+function MiniQuotaRing({ snap, index, now }: { snap: AgentQuotaSnapshot; index: number; now: number }) {
   const size = 34;
   const center = size / 2;
   const resolved = resolveQuotaRings(snap.windows);
@@ -85,18 +92,21 @@ function MiniQuotaRing({ snap, index }: { snap: AgentQuotaSnapshot; index: numbe
       : [`• ${snap.error || '暂未读取到账户余额'}`]
     : resolved.mode === 'dual'
       ? [
-          `• 外环 5h (${resolved.outer.label}): 剩余 ${resolved.outer.remainingPercent.toFixed(1)}%`,
-          `• 内环 周 (${resolved.inner.label}): 剩余 ${resolved.inner.remainingPercent.toFixed(1)}%`
+          `• 外环 5h (${resolved.outer.label}): 剩余 ${resolved.outer.remainingPercent.toFixed(1)}%${resetSuffix(resolved.outer.resetsAtMs, now)}`,
+          `• 内环 周 (${resolved.inner.label}): 剩余 ${resolved.inner.remainingPercent.toFixed(1)}%${resetSuffix(resolved.inner.resetsAtMs, now)}`
         ]
       : resolved.mode === 'single'
-        ? [`• 配额 (${resolved.single.label}): 剩余 ${resolved.single.remainingPercent.toFixed(1)}%`]
+        ? [`• 配额 (${resolved.single.label}): 剩余 ${resolved.single.remainingPercent.toFixed(1)}%${resetSuffix(resolved.single.resetsAtMs, now)}`]
         : ['• 暂无可用配额窗口'];
 
   const tooltipLines = [
     `${snap.displayName}${snap.planLabel && !balanceMode ? ` (${snap.planLabel})` : ''}`,
     ...ringLines,
-    `今日 Token: ${snap.todayStats.totalTokens.toLocaleString()}`
-  ].join('\n');
+    `今日 Token: ${snap.todayStats.totalTokens.toLocaleString()}`,
+    snap.lastUpdatedMs ? `数据更新于 ${formatRelativeAge(snap.lastUpdatedMs, now)}` : ''
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const iconSize = resolved.mode === 'dual' ? 13 : 15;
   const animatedPct = useCountUp(balanceMode ? null : snap.bottleneckPercent);
@@ -184,6 +194,7 @@ export const CapsuleBar: React.FC<Props> = ({ state }) => {
   });
 
   const visibleAgents = getVisibleAgentIds(state.settings);
+  const now = useNow(60_000);
 
   const snapSignature = visibleAgents
     .map(id => {
@@ -302,7 +313,7 @@ export const CapsuleBar: React.FC<Props> = ({ state }) => {
           {visibleAgents.map((id, idx) => (
             <React.Fragment key={id}>
               {idx > 0 && <span className="capsule-divider" />}
-              <MiniQuotaRing snap={state.snapshots[id]} index={idx} />
+              <MiniQuotaRing snap={state.snapshots[id]} index={idx} now={now} />
             </React.Fragment>
           ))}
           {state.settings.clickThrough && (

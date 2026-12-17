@@ -1,8 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FullStatePayload } from '../../shared/types';
 import { getRegisteredModules } from '../modules/registry';
+import { workspaceLabels } from '../../shared/format';
 import { SettingsDrawer } from './SettingsDrawer';
 import { UiIcon } from './UiPrimitives';
+import { usePersistentState } from './usePersistentState';
 
 interface Props {
   state: FullStatePayload;
@@ -18,7 +20,9 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
     [state.channels]
   );
 
-  const [activeTab, setActiveTab] = useState<string>(modules[0]?.meta.id || 'overview');
+  // Collapsing to the capsule unmounts this panel; remember the tab so reopening lands where you left off.
+  const [activeTab, setActiveTab] = usePersistentState<string>('activeTab', modules[0]?.meta.id || 'overview');
+  const wsLabels = useMemo(() => workspaceLabels(state.recentWorkspaces), [state.recentWorkspaces]);
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const dragRef = useRef<{ active: boolean; moved: boolean; startX: number; startY: number; lastX: number; lastY: number }>({
@@ -163,12 +167,12 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
             className="workspace-select"
             value={state.settings.activeWorkspace || ''}
             onChange={e => void window.agentFlyout.updateSettings({ activeWorkspace: e.target.value || null })}
-            title="选择当前主工作区"
+            title={state.settings.activeWorkspace ? `当前主工作区：${state.settings.activeWorkspace}` : '选择当前主工作区'}
           >
             <option value="">全局视角</option>
             {state.recentWorkspaces.map(ws => (
-              <option key={ws} value={ws}>
-                {ws.split(/[\\/]/).filter(Boolean).pop() || ws}
+              <option key={ws} value={ws} title={ws}>
+                {wsLabels.get(ws) || ws}
               </option>
             ))}
           </select>
