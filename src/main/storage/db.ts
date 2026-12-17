@@ -57,6 +57,28 @@ export const DEFAULT_PROMPTS: PromptTemplate[] = [
   }
 ];
 
+/** Newest messages kept in memory (and in the JSON fallback) per channel. */
+const CACHED_MESSAGES_PER_CHANNEL = 300;
+/** Newest messages kept in SQLite per channel; older ones are pruned at startup. */
+const DISK_MESSAGES_PER_CHANNEL = 2000;
+
+export function capMessagesPerChannel<T extends { channelId: string }>(
+  messages: T[],
+  perChannel = CACHED_MESSAGES_PER_CHANNEL
+): T[] {
+  const seen = new Map<string, number>();
+  const keptReversed: T[] = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || typeof m !== 'object') continue;
+    const n = seen.get(m.channelId) ?? 0;
+    if (n >= perChannel) continue;
+    seen.set(m.channelId, n + 1);
+    keptReversed.push(m);
+  }
+  return keptReversed.reverse();
+}
+
 interface JsonDbPayload {
   settings: AppSettings;
   channels: Record<string, CollabChannel>;
@@ -234,10 +256,39 @@ export class AppDatabase {
     }
     this.ensureChannel('#global', '#全局', null);
 
-    const msgs = this.sqliteDb
-      .prepare('SELECT * FROM collab_messages ORDER BY created_at_ms DESC LIMIT 300')
-      .all()
-      .reverse();
+    // Keep the on-disk history bounded, then load the newest messages of
+    // *each* channel. A single global LIMIT let one busy channel push every
+    // other channel's history out of view.
+    try {
+      this.sqliteDb
+        .prepare(
+          `DELETE FROM collab_messages WHERE id IN (
+             SELECT id FROM (
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY created_at_ms DESC) AS rn
+               FROM collab_messages
+             ) WHERE rn > ?
+           )`
+        )
+        .run(DISK_MESSAGES_PER_CHANNEL);
+    } catch {
+      // window functions unavailable: skip pruning, never block startup
+    }
+    let msgs: Record<string, unknown>[];
+    try {
+      msgs = this.sqliteDb
+        .prepare(
+          `SELECT * FROM (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY channel_id ORDER BY created_at_ms DESC) AS rn
+             FROM collab_messages
+           ) WHERE rn <= ? ORDER BY created_at_ms ASC`
+        )
+        .all(CACHED_MESSAGES_PER_CHANNEL);
+    } catch {
+      msgs = this.sqliteDb
+        .prepare('SELECT * FROM collab_messages ORDER BY created_at_ms DESC LIMIT 300')
+        .all()
+        .reverse();
+    }
     this.cache.messages = msgs.map((r: Record<string, unknown>) => ({
       id: String(r.id),
       channelId: String(r.channel_id),
@@ -262,7 +313,7 @@ export class AppDatabase {
         this.cache = {
           settings: normalizeAppSettings(parsed.settings || {}),
           channels: { ...createInitialPayload().channels, ...(parsed.channels || {}) },
-          messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-300) : [],
+          messages: Array.isArray(parsed.messages) ? capMessagesPerChannel(parsed.messages) : [],
           mcpStash: {
             claude: parsed.mcpStash?.claude || {},
             codex: parsed.mcpStash?.codex || {},
@@ -272,6 +323,13 @@ export class AppDatabase {
         };
       }
     } catch {
+      // Don't let the next save silently overwrite a file we couldn't parse:
+      // keep it aside so settings and history can still be recovered by hand.
+      try {
+        fs.renameSync(this.jsonFallbackPath, `${this.jsonFallbackPath}.corrupt-${Date.now()}`);
+      } catch {
+        // ignore
+      }
       this.cache = createInitialPayload();
     }
   }
@@ -391,9 +449,7 @@ export class AppDatabase {
 
   appendMessage(msg: CollabMessage): CollabMessage {
     this.cache.messages.push(msg);
-    if (this.cache.messages.length > 500) {
-      this.cache.messages = this.cache.messages.slice(-500);
-    }
+    this.trimChannelCache(msg.channelId);
     const ch = this.cache.channels[msg.channelId];
     if (ch) {
       ch.lastMessageAtMs = msg.createdAtMs;
@@ -432,6 +488,21 @@ export class AppDatabase {
       this.flushJson();
     }
     return msg;
+  }
+
+  /** Drop the oldest cached messages of one channel beyond its cap. */
+  private trimChannelCache(channelId: string): void {
+    let count = 0;
+    for (const m of this.cache.messages) if (m.channelId === channelId) count++;
+    let excess = count - CACHED_MESSAGES_PER_CHANNEL;
+    if (excess <= 0) return;
+    this.cache.messages = this.cache.messages.filter(m => {
+      if (excess > 0 && m.channelId === channelId) {
+        excess--;
+        return false;
+      }
+      return true;
+    });
   }
 
   /** Returns true only when the unread counter actually changed. */

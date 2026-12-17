@@ -5,6 +5,7 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import type { AgentQuotaSnapshot, DailyTokenStat, QuotaWindow } from '../../shared/types';
 import { computeBottleneckPercent, estimateTokenCostUsd, formatLocalDateKey, getLastNDaysKeys } from '../../shared/pricing';
+import { JsonlTailCache } from './jsonlTail';
 
 export interface CodexCollectorOptions {
   homeDir?: string;
@@ -12,6 +13,61 @@ export interface CodexCollectorOptions {
   codexExePath?: string;
   nowMs?: number;
   skipLiveRpc?: boolean;
+  /** Minimum gap between `codex app-server` spawns for quota (default 60s). */
+  liveMinIntervalMs?: number;
+  /** Injected for tests; defaults to spawning the real CLI. */
+  fetchLiveRateLimits?: typeof fetchCodexLiveRateLimits;
+}
+
+/**
+ * Reading live quota spawns `codex app-server` (up to 12s). The collector is
+ * re-run every few seconds while a Codex session writes its log, so without a
+ * throttle we'd keep spawning processes. One spawn per interval; in between,
+ * the last good live answer is reused for up to 15 minutes.
+ */
+const LIVE_MIN_INTERVAL_MS = 60_000;
+const LIVE_REUSE_MAX_AGE_MS = 15 * 60_000;
+type LiveResult = { ok: boolean; planLabel: string | null; windows: QuotaWindow[]; error?: string };
+let liveCache: { cli: string; attemptAtMs: number; okAtMs: number; lastOk: LiveResult | null; lastError?: string } | null =
+  null;
+let liveInFlight: Promise<LiveResult> | null = null;
+
+export function resetCodexLiveCache(): void {
+  liveCache = null;
+  liveInFlight = null;
+}
+
+async function getLiveRateLimitsThrottled(
+  cli: string,
+  nowMs: number,
+  minIntervalMs: number,
+  fetcher: (cliPath: string) => Promise<LiveResult>
+): Promise<(LiveResult & { atMs: number; fresh: boolean }) | null> {
+  const cache = liveCache && liveCache.cli === cli ? liveCache : null;
+  const reuse = () =>
+    cache?.lastOk && nowMs - cache.okAtMs <= LIVE_REUSE_MAX_AGE_MS
+      ? { ...cache.lastOk, atMs: cache.okAtMs, fresh: false }
+      : cache?.lastError
+        ? { ok: false, planLabel: null, windows: [], error: cache.lastError, atMs: cache.attemptAtMs, fresh: false }
+        : null;
+  if (cache && nowMs - cache.attemptAtMs < minIntervalMs) {
+    return reuse();
+  }
+  // Never run two app-server processes at once.
+  const pending = liveInFlight ?? (liveInFlight = fetcher(cli));
+  let res: LiveResult;
+  try {
+    res = await pending;
+  } finally {
+    if (liveInFlight === pending) liveInFlight = null;
+  }
+  if (res.ok && res.windows.length > 0) {
+    liveCache = { cli, attemptAtMs: nowMs, okAtMs: nowMs, lastOk: res };
+    return { ...res, atMs: nowMs, fresh: true };
+  }
+  liveCache = { cli, attemptAtMs: nowMs, okAtMs: cache?.okAtMs ?? 0, lastOk: cache?.lastOk ?? null, lastError: res.error };
+  const fallback = reuse();
+  return fallback && fallback.ok ? fallback : { ...res, atMs: nowMs, fresh: true };
 }
 
 export function resolveCodexExecutable(options: CodexCollectorOptions = {}): string | null {
@@ -200,7 +256,112 @@ export function fetchCodexLiveRateLimits(cliPath: string, timeoutMs = 12000): Pr
   });
 }
 
-function collectJsonlFiles(dir: string, cutoffMs: number, out: Array<{ path: string; mtimeMs: number }> = []) {
+interface CodexFileState {
+  currentModel: string | null;
+  prevTotalInput: number;
+  prevTotalCached: number;
+  prevTotalOutput: number;
+  workspaces: Set<string>;
+  approvalPending: boolean;
+  latestRateLimits: { planLabel: string | null; windows: QuotaWindow[]; observedAtMs: number } | null;
+  days: Map<string, DailyTokenStat>;
+}
+
+/** Parsed per-file state survives between refreshes; only appended bytes are re-read. */
+const codexLogCache = new JsonlTailCache<CodexFileState>(
+  () => ({
+    currentModel: null,
+    prevTotalInput: 0,
+    prevTotalCached: 0,
+    prevTotalOutput: 0,
+    workspaces: new Set(),
+    approvalPending: false,
+    latestRateLimits: null,
+    days: new Map()
+  }),
+  (state, row, file) => {
+    const ts = row.timestamp ? Date.parse(String(row.timestamp)) : file.mtimeMs;
+    const validTs = Number.isFinite(ts) ? ts : file.mtimeMs;
+    const payload = (row.payload || {}) as Record<string, unknown>;
+
+    if (row.type === 'session_meta' && typeof payload.cwd === 'string' && payload.cwd.trim()) {
+      state.workspaces.add(payload.cwd.trim());
+    }
+    if (row.type === 'turn_context' && typeof payload.model === 'string') {
+      state.currentModel = payload.model;
+    }
+
+    const pType = String(payload.type || row.type || '');
+    if (pType === 'exec_approval_request' || pType === 'apply_patch_approval_request') {
+      state.approvalPending = true;
+    } else if (
+      pType === 'exec_command_end' ||
+      pType === 'patch_apply_end' ||
+      pType === 'task_complete' ||
+      pType === 'agent_message'
+    ) {
+      state.approvalPending = false;
+    }
+
+    if (row.type !== 'event_msg' || payload.type !== 'token_count') return;
+
+    if (payload.rate_limits && (!state.latestRateLimits || validTs >= state.latestRateLimits.observedAtMs)) {
+      const norm = normalizeCodexRateLimits(payload.rate_limits as Record<string, unknown>, 'local_estimate');
+      if (norm.windows.length > 0) {
+        state.latestRateLimits = { planLabel: norm.planLabel, windows: norm.windows, observedAtMs: validTs };
+      }
+    }
+
+    const info = payload.info as Record<string, unknown> | null | undefined;
+    if (!info || typeof info !== 'object') return;
+    const lastUsage = info.last_token_usage as Record<string, unknown> | undefined;
+    const totalUsage = info.total_token_usage as Record<string, unknown> | undefined;
+
+    let dInput = 0;
+    let dCached = 0;
+    let dOutput = 0;
+
+    if (lastUsage && typeof lastUsage === 'object') {
+      dCached = Number(lastUsage.cached_input_tokens || 0);
+      const rawInput = Number(lastUsage.input_tokens || 0);
+      dInput = Math.max(0, rawInput - dCached);
+      dOutput = Number(lastUsage.output_tokens || 0) + Number(lastUsage.reasoning_output_tokens || 0);
+    } else if (totalUsage && typeof totalUsage === 'object') {
+      const tCached = Number(totalUsage.cached_input_tokens || 0);
+      const tInput = Number(totalUsage.input_tokens || 0);
+      const tOutput = Number(totalUsage.output_tokens || 0) + Number(totalUsage.reasoning_output_tokens || 0);
+      dCached = Math.max(0, tCached - state.prevTotalCached);
+      dInput = Math.max(0, tInput - state.prevTotalInput - dCached);
+      dOutput = Math.max(0, tOutput - state.prevTotalOutput);
+      state.prevTotalCached = tCached;
+      state.prevTotalInput = tInput;
+      state.prevTotalOutput = tOutput;
+    }
+
+    if (dInput <= 0 && dCached <= 0 && dOutput <= 0) return;
+    const dateKey = formatLocalDateKey(validTs);
+    let day = state.days.get(dateKey);
+    if (!day) {
+      day = { date: dateKey, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 };
+      state.days.set(dateKey, day);
+    }
+    day.inputTokens += dInput;
+    day.cachedInputTokens += dCached;
+    day.outputTokens += dOutput;
+    day.totalTokens += dInput + dCached + dOutput;
+    day.costUsd += estimateTokenCostUsd(
+      { inputTokens: dInput, cachedInputTokens: dCached, outputTokens: dOutput },
+      state.currentModel,
+      'codex'
+    );
+  }
+);
+
+function collectJsonlFiles(
+  dir: string,
+  cutoffMs: number,
+  out: Array<{ path: string; mtimeMs: number; size: number }> = []
+) {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -215,7 +376,7 @@ function collectJsonlFiles(dir: string, cutoffMs: number, out: Array<{ path: str
       try {
         const st = fs.statSync(full);
         if (st.mtimeMs >= cutoffMs) {
-          out.push({ path: full, mtimeMs: st.mtimeMs });
+          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
         }
       } catch {
         // ignore
@@ -253,110 +414,30 @@ export function scanCodexLocalSessions(homeDir: string, nowMs = Date.now()): {
 
   for (let idx = 0; idx < files.length; idx++) {
     const file = files[idx];
-    let text = '';
-    try {
-      text = fs.readFileSync(file.path, 'utf8');
-    } catch {
-      continue;
+    const state = codexLogCache.read(file.path, file);
+
+    for (const ws of state.workspaces) workspacesSet.add(ws);
+
+    // Detect approval wait only on the newest active file (modified within 10 mins)
+    if (idx === 0 && nowMs - file.mtimeMs < 10 * 60_000) {
+      latestApprovalPending = state.approvalPending;
     }
 
-    let currentModel: string | null = null;
-    let prevTotalInput = 0;
-    let prevTotalCached = 0;
-    let prevTotalOutput = 0;
+    if (state.latestRateLimits && (!latestRateLimits || state.latestRateLimits.observedAtMs >= latestRateLimits.observedAtMs)) {
+      latestRateLimits = state.latestRateLimits;
+    }
 
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-
-      const ts = row.timestamp ? Date.parse(String(row.timestamp)) : file.mtimeMs;
-      const validTs = Number.isFinite(ts) ? ts : file.mtimeMs;
-      const payload = (row.payload || {}) as Record<string, unknown>;
-
-      if (row.type === 'session_meta' && typeof payload.cwd === 'string' && payload.cwd.trim()) {
-        workspacesSet.add(payload.cwd.trim());
-      }
-      if (row.type === 'turn_context' && typeof payload.model === 'string') {
-        currentModel = payload.model;
-      }
-
-      // Detect approval wait only on the newest active file (modified within 10 mins)
-      if (idx === 0 && nowMs - file.mtimeMs < 10 * 60_000) {
-        const pType = String(payload.type || row.type || '');
-        if (pType === 'exec_approval_request' || pType === 'apply_patch_approval_request') {
-          latestApprovalPending = true;
-        } else if (
-          pType === 'exec_command_end' ||
-          pType === 'patch_apply_end' ||
-          pType === 'task_complete' ||
-          pType === 'agent_message'
-        ) {
-          latestApprovalPending = false;
-        }
-      }
-
-      if (row.type === 'event_msg' && payload.type === 'token_count') {
-        if (payload.rate_limits && (!latestRateLimits || validTs >= latestRateLimits.observedAtMs)) {
-          const norm = normalizeCodexRateLimits(payload.rate_limits as Record<string, unknown>, 'local_estimate');
-          if (norm.windows.length > 0) {
-            latestRateLimits = {
-              planLabel: norm.planLabel,
-              windows: norm.windows,
-              observedAtMs: validTs
-            };
-          }
-        }
-
-        const info = payload.info as Record<string, unknown> | null | undefined;
-        if (info && typeof info === 'object') {
-          const lastUsage = info.last_token_usage as Record<string, unknown> | undefined;
-          const totalUsage = info.total_token_usage as Record<string, unknown> | undefined;
-
-          let dInput = 0;
-          let dCached = 0;
-          let dOutput = 0;
-
-          if (lastUsage && typeof lastUsage === 'object') {
-            dCached = Number(lastUsage.cached_input_tokens || 0);
-            const rawInput = Number(lastUsage.input_tokens || 0);
-            dInput = Math.max(0, rawInput - dCached);
-            dOutput = Number(lastUsage.output_tokens || 0) + Number(lastUsage.reasoning_output_tokens || 0);
-          } else if (totalUsage && typeof totalUsage === 'object') {
-            const tCached = Number(totalUsage.cached_input_tokens || 0);
-            const tInput = Number(totalUsage.input_tokens || 0);
-            const tOutput = Number(totalUsage.output_tokens || 0) + Number(totalUsage.reasoning_output_tokens || 0);
-            dCached = Math.max(0, tCached - prevTotalCached);
-            dInput = Math.max(0, tInput - prevTotalInput - dCached);
-            dOutput = Math.max(0, tOutput - prevTotalOutput);
-            prevTotalCached = tCached;
-            prevTotalInput = tInput;
-            prevTotalOutput = tOutput;
-          }
-
-          const dateKey = formatLocalDateKey(validTs);
-          const bucket = dayMap.get(dateKey);
-          if (bucket && (dInput > 0 || dCached > 0 || dOutput > 0)) {
-            bucket.inputTokens += dInput;
-            bucket.cachedInputTokens += dCached;
-            bucket.outputTokens += dOutput;
-            bucket.totalTokens += dInput + dCached + dOutput;
-            bucket.costUsd += estimateTokenCostUsd(
-              { inputTokens: dInput, cachedInputTokens: dCached, outputTokens: dOutput },
-              currentModel,
-              'codex'
-            );
-          }
-        }
-      }
+    for (const [dateKey, day] of state.days) {
+      const bucket = dayMap.get(dateKey);
+      if (!bucket) continue;
+      bucket.inputTokens += day.inputTokens;
+      bucket.cachedInputTokens += day.cachedInputTokens;
+      bucket.outputTokens += day.outputTokens;
+      bucket.totalTokens += day.totalTokens;
+      bucket.costUsd += day.costUsd;
     }
   }
+  codexLogCache.retainOnly(new Set(files.map(f => f.path)));
 
   const dailyStats = dayKeys.map(k => {
     const s = dayMap.get(k)!;
@@ -387,14 +468,21 @@ export async function collectCodexSnapshot(options: CodexCollectorOptions = {}):
   if (!options.skipLiveRpc) {
     const cli = resolveCodexExecutable(options);
     if (cli) {
-      const live = await fetchCodexLiveRateLimits(cli);
-      if (live.ok && live.windows.length > 0) {
+      const live = await getLiveRateLimitsThrottled(
+        cli,
+        nowMs,
+        options.liveMinIntervalMs ?? LIVE_MIN_INTERVAL_MS,
+        options.fetchLiveRateLimits ?? fetchCodexLiveRateLimits
+      );
+      const localObservedAt = local.latestRateLimits?.observedAtMs ?? 0;
+      // A cached live answer must not hide newer numbers the session log already reported.
+      if (live && live.ok && live.windows.length > 0 && (live.fresh || live.atMs >= localObservedAt)) {
         windows = live.windows;
         planLabel = live.planLabel || planLabel;
         dataSource = 'official';
         error = undefined;
       } else if (windows.length === 0) {
-        error = live.error;
+        error = live?.error;
       }
     } else if (windows.length === 0) {
       error = '未检测到 codex.exe';

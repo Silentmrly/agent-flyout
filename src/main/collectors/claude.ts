@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentQuotaSnapshot, DailyTokenStat, QuotaWindow } from '../../shared/types';
 import { computeBottleneckPercent, estimateTokenCostUsd, formatLocalDateKey, getLastNDaysKeys } from '../../shared/pricing';
 import { proxiedHttpsRequest } from '../net/proxy';
+import { JsonlTailCache } from './jsonlTail';
 
 export interface ClaudeCollectorOptions {
   homeDir?: string;
@@ -12,9 +14,142 @@ export interface ClaudeCollectorOptions {
   sevenDayBudgetTokens?: number;
   oauthToken?: string;
   skipRemoteQuota?: boolean;
+  /** Minimum gap between calls to the usage endpoint (default 60s). */
+  remoteMinIntervalMs?: number;
+  /** Injected for tests; defaults to the real HTTPS call. */
+  fetchOfficialUsage?: (token: string) => Promise<QuotaWindow[] | null>;
 }
 
-function collectJsonlFiles(dir: string, cutoffMs: number, out: Array<{ path: string; mtimeMs: number }> = []) {
+/**
+ * The collector runs every few seconds while Claude is writing logs. Calling
+ * the usage endpoint that often risks rate limiting, and a single failed call
+ * used to flip the card from official numbers to the rough local estimate.
+ * So: at most one remote call per interval, and a recent official answer is
+ * reused when a call is skipped or fails.
+ */
+const REMOTE_MIN_INTERVAL_MS = 60_000;
+const REMOTE_REUSE_MAX_AGE_MS = 15 * 60_000;
+let remoteUsageCache: {
+  tokenKey: string;
+  attemptAtMs: number;
+  okAtMs: number;
+  windows: QuotaWindow[] | null;
+} | null = null;
+
+function tokenKeyOf(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+}
+
+export function resetClaudeRemoteUsageCache(): void {
+  remoteUsageCache = null;
+}
+
+async function getOfficialUsageThrottled(
+  token: string,
+  nowMs: number,
+  minIntervalMs: number,
+  fetcher: (token: string) => Promise<QuotaWindow[] | null> = fetchClaudeOfficialUsage
+): Promise<QuotaWindow[] | null> {
+  const key = tokenKeyOf(token);
+  const cache = remoteUsageCache && remoteUsageCache.tokenKey === key ? remoteUsageCache : null;
+  const reusable = cache?.windows && nowMs - cache.okAtMs <= REMOTE_REUSE_MAX_AGE_MS ? cache.windows : null;
+  if (cache && nowMs - cache.attemptAtMs < minIntervalMs) {
+    return reusable;
+  }
+  const fresh = await fetcher(token);
+  if (fresh) {
+    remoteUsageCache = { tokenKey: key, attemptAtMs: nowMs, okAtMs: nowMs, windows: fresh };
+    return fresh;
+  }
+  remoteUsageCache = {
+    tokenKey: key,
+    attemptAtMs: nowMs,
+    okAtMs: cache?.okAtMs ?? 0,
+    windows: cache?.windows ?? null
+  };
+  return reusable;
+}
+
+/** ~/.claude.json can be several MB; parse it again only when it changes. */
+let claudeJsonCache: { path: string; mtimeMs: number; size: number; projects: string[] } | null = null;
+
+function readClaudeJsonProjects(claudeJsonPath: string): string[] {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(claudeJsonPath);
+  } catch {
+    return [];
+  }
+  if (
+    claudeJsonCache &&
+    claudeJsonCache.path === claudeJsonPath &&
+    claudeJsonCache.mtimeMs === st.mtimeMs &&
+    claudeJsonCache.size === st.size
+  ) {
+    return claudeJsonCache.projects;
+  }
+  let projects: string[] = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8')) as { projects?: Record<string, unknown> };
+    if (parsed.projects && typeof parsed.projects === 'object') {
+      projects = Object.keys(parsed.projects);
+    }
+  } catch {
+    // half-written or invalid: don't cache, try again next time
+    return claudeJsonCache?.path === claudeJsonPath ? claudeJsonCache.projects : [];
+  }
+  claudeJsonCache = { path: claudeJsonPath, mtimeMs: st.mtimeMs, size: st.size, projects };
+  return projects;
+}
+
+interface ClaudeUsageItem {
+  input: number;
+  cacheCreate: number;
+  cacheRead: number;
+  output: number;
+  ts: number;
+  model: string;
+}
+
+interface ClaudeFileState {
+  items: Map<string, ClaudeUsageItem>;
+  workspaces: Set<string>;
+}
+
+/** Parsed per-file state survives between refreshes; only appended bytes are re-read. */
+const claudeLogCache = new JsonlTailCache<ClaudeFileState>(
+  () => ({ items: new Map(), workspaces: new Set() }),
+  (state, row, file) => {
+    if (typeof row.cwd === 'string' && row.cwd.trim()) {
+      state.workspaces.add(row.cwd.trim());
+    }
+    const msg = row.message as Record<string, unknown> | undefined;
+    const usage = msg?.usage as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== 'object') return;
+
+    const ts = row.timestamp ? Date.parse(String(row.timestamp)) : file.mtimeMs;
+    const validTs = Number.isFinite(ts) ? ts : file.mtimeMs;
+    const msgId = String(msg?.id || row.uuid || `${file.path}:${validTs}`);
+    const item: ClaudeUsageItem = {
+      input: Number(usage.input_tokens || 0),
+      cacheCreate: Number(usage.cache_creation_input_tokens || 0),
+      cacheRead: Number(usage.cache_read_input_tokens || 0),
+      output: Number(usage.output_tokens || 0),
+      ts: validTs,
+      model: String(msg?.model || 'claude-sonnet-4')
+    };
+    const prev = state.items.get(msgId);
+    if (!prev || item.output >= prev.output) {
+      state.items.set(msgId, item);
+    }
+  }
+);
+
+function collectJsonlFiles(
+  dir: string,
+  cutoffMs: number,
+  out: Array<{ path: string; mtimeMs: number; size: number }> = []
+) {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -29,7 +164,7 @@ function collectJsonlFiles(dir: string, cutoffMs: number, out: Array<{ path: str
       try {
         const st = fs.statSync(full);
         if (st.mtimeMs >= cutoffMs) {
-          out.push({ path: full, mtimeMs: st.mtimeMs });
+          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
         }
       } catch {
         // ignore
@@ -74,67 +209,30 @@ export function scanClaudeLocalLogs(
   const cutoff5h = nowMs - 5 * 3600_000;
   const files = collectJsonlFiles(projectsDir, cutoff7d - 86400_000).sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  const seenMsgIds = new Map<string, { input: number; cacheCreate: number; cacheRead: number; output: number; ts: number; model: string }>();
+  const seenMsgIds = new Map<string, ClaudeUsageItem>();
   const workspacesSet = new Set<string>();
   let oldest5hTs: number | null = null;
 
   for (const f of files) {
-    let text = '';
-    try {
-      text = fs.readFileSync(f.path, 'utf8');
-    } catch {
-      continue;
-    }
-
-    for (const line of text.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-
-      if (typeof row.cwd === 'string' && row.cwd.trim()) {
-        workspacesSet.add(row.cwd.trim());
-      }
-
-      const msg = row.message as Record<string, unknown> | undefined;
-      const usage = msg?.usage as Record<string, unknown> | undefined;
-      if (!usage || typeof usage !== 'object') continue;
-
-      const ts = row.timestamp ? Date.parse(String(row.timestamp)) : f.mtimeMs;
-      const validTs = Number.isFinite(ts) ? ts : f.mtimeMs;
-      const msgId = String(msg?.id || row.uuid || `${f.path}:${validTs}`);
-
-      const input = Number(usage.input_tokens || 0);
-      const cacheCreate = Number(usage.cache_creation_input_tokens || 0);
-      const cacheRead = Number(usage.cache_read_input_tokens || 0);
-      const output = Number(usage.output_tokens || 0);
-      const model = String(msg?.model || 'claude-sonnet-4');
-
-      // Claude streams multiple lines for same message.id; keep highest output count
+    const state = claudeLogCache.read(f.path, f);
+    for (const ws of state.workspaces) workspacesSet.add(ws);
+    // Claude streams multiple lines for same message.id; keep highest output count
+    for (const [msgId, item] of state.items) {
       const prev = seenMsgIds.get(msgId);
-      if (!prev || output >= prev.output) {
-        seenMsgIds.set(msgId, { input, cacheCreate, cacheRead, output, ts: validTs, model });
+      if (!prev || item.output >= prev.output) {
+        seenMsgIds.set(msgId, item);
       }
     }
   }
+  claudeLogCache.retainOnly(new Set(files.map(f => f.path)));
 
   // Read real project paths from ~/.claude.json (`projects` object keys)
   try {
-    const claudeJsonPath = path.join(homeDir, '.claude.json');
-    if (fs.existsSync(claudeJsonPath)) {
-      const parsed = JSON.parse(fs.readFileSync(claudeJsonPath, 'utf8')) as { projects?: Record<string, unknown> };
-      if (parsed.projects && typeof parsed.projects === 'object') {
-        for (const p of Object.keys(parsed.projects)) {
-          const low = p.toLowerCase();
-          if (low.includes('appdata\\local\\claude\\data') || low.includes('scratch-workspaces')) continue;
-          if (fs.existsSync(p)) {
-            workspacesSet.add(p);
-          }
-        }
+    for (const p of readClaudeJsonProjects(path.join(homeDir, '.claude.json'))) {
+      const low = p.toLowerCase();
+      if (low.includes('appdata\\local\\claude\\data') || low.includes('scratch-workspaces')) continue;
+      if (fs.existsSync(p)) {
+        workspacesSet.add(p);
       }
     }
   } catch {
@@ -275,7 +373,12 @@ export async function collectClaudeSnapshot(options: ClaudeCollectorOptions = {}
 
   const token = options.oauthToken?.trim() || readClaudeCredentialsToken(homeDir);
   if (token && !options.skipRemoteQuota) {
-    const official = await fetchClaudeOfficialUsage(token);
+    const official = await getOfficialUsageThrottled(
+      token,
+      nowMs,
+      options.remoteMinIntervalMs ?? REMOTE_MIN_INTERVAL_MS,
+      options.fetchOfficialUsage
+    );
     if (official) {
       windows = official;
       dataSource = 'official';
