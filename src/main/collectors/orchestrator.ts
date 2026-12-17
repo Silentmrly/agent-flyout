@@ -15,6 +15,26 @@ import { collectAntigravitySnapshot } from './antigravity';
 import { collectClaudeSnapshot } from './claude';
 import { collectDshSnapshot } from './dsh';
 
+export interface AgentCollectors {
+  claude: typeof collectClaudeSnapshot;
+  codex: typeof collectCodexSnapshot;
+  antigravity: typeof collectAntigravitySnapshot;
+  dsh: typeof collectDshSnapshot;
+}
+
+const DEFAULT_COLLECTORS: AgentCollectors = {
+  claude: collectClaudeSnapshot,
+  codex: collectCodexSnapshot,
+  antigravity: collectAntigravitySnapshot,
+  dsh: collectDshSnapshot
+};
+
+const LOW_QUOTA_PERCENT = 15;
+const LOW_QUOTA_REARM_PERCENT = 20;
+const SESSION_MAX_AGE_MS = 24 * 3600_000;
+const COMPLETED_ALERT_MS = 12_000;
+const MAX_TRACKED_SESSIONS = 60;
+
 export class CollectorOrchestrator {
   private snapshots: Record<AgentId, AgentQuotaSnapshot>;
   private sessions: Map<string, ActiveSessionInfo> = new Map();
@@ -32,8 +52,15 @@ export class CollectorOrchestrator {
   private debounceTimers: Map<AgentId, NodeJS.Timeout> = new Map();
   private watchers: fs.FSWatcher[] = [];
   private onChangeCallbacks: Array<() => void> = [];
+  private inFlight: Map<AgentId, Promise<void>> = new Map();
+  private rerunRequested: Set<AgentId> = new Set();
+  private lowQuotaAlerted: Set<AgentId> = new Set();
+  private alertTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly db: AppDatabase) {
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly collectors: AgentCollectors = DEFAULT_COLLECTORS
+  ) {
     const emptyDay = {
       date: new Date().toISOString().slice(0, 10),
       inputTokens: 0,
@@ -106,6 +133,8 @@ export class CollectorOrchestrator {
 
   stop(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
     for (const t of this.debounceTimers.values()) clearTimeout(t);
     this.debounceTimers.clear();
     for (const w of this.watchers) {
@@ -169,12 +198,71 @@ export class CollectorOrchestrator {
     ]);
   }
 
-  async refreshAgent(agent: AgentId): Promise<void> {
+  /**
+   * Refresh one agent. Calls for the same agent never overlap: while one is
+   * running, further requests are folded into a single follow-up run, so a
+   * burst of log writes can't start several Codex app-server processes or
+   * remote quota calls in parallel.
+   */
+  refreshAgent(agent: AgentId): Promise<void> {
+    const running = this.inFlight.get(agent);
+    if (running) {
+      this.rerunRequested.add(agent);
+      return running;
+    }
+    const task = (async () => {
+      try {
+        do {
+          this.rerunRequested.delete(agent);
+          await this.collectAgent(agent);
+        } while (this.rerunRequested.has(agent));
+      } finally {
+        this.inFlight.delete(agent);
+      }
+    })();
+    this.inFlight.set(agent, task);
+    return task;
+  }
+
+  private async collectAgent(agent: AgentId): Promise<void> {
     const settings = this.db.getSettings();
     const collectedWorkspaces: string[] = [];
 
+    // Disabled agents are not scanned at all: no log parsing, no CLI spawn, no network.
+    if (!settings.enabledAgents[agent]) {
+      this.snapshots[agent].enabled = false;
+      this.lowQuotaAlerted.delete(agent);
+      this.emitChange();
+      return;
+    }
+
+    // Collectors start with synchronous file scans; yield first so a refresh of all
+    // four agents doesn't hold the main process (and the window's IPC) in one block.
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    try {
+      await this.runCollector(agent, settings, collectedWorkspaces);
+    } catch (err) {
+      // One failing collector must not take down the others or leave an
+      // unhandled rejection; keep the last good numbers and say why.
+      const reason = err instanceof Error ? err.message : String(err);
+      this.snapshots[agent] = {
+        ...this.snapshots[agent],
+        enabled: true,
+        error: `采集失败：${reason.slice(0, 120)}`
+      };
+    }
+
+    this.afterCollect(agent, collectedWorkspaces);
+  }
+
+  private async runCollector(
+    agent: AgentId,
+    settings: ReturnType<AppDatabase['getSettings']>,
+    collectedWorkspaces: string[]
+  ): Promise<void> {
     if (agent === 'codex') {
-      const res = await collectCodexSnapshot();
+      const res = await this.collectors.codex();
       res.snapshot.enabled = Boolean(settings.enabledAgents.codex);
       const hookOverride = this.getEffectiveState('codex', res.snapshot.activityState);
       res.snapshot.activityState = hookOverride;
@@ -195,16 +283,20 @@ export class CollectorOrchestrator {
       this.snapshots.codex = res.snapshot;
       collectedWorkspaces.push(...res.recentWorkspaces);
     } else if (agent === 'antigravity') {
-      const res = await collectAntigravitySnapshot();
+      const res = await this.collectors.antigravity();
       res.snapshot.enabled = Boolean(settings.enabledAgents.antigravity);
       res.snapshot.activityState = this.getEffectiveState('antigravity', res.snapshot.activityState);
       this.snapshots.antigravity = res.snapshot;
+      // The conversation list is authoritative: drop entries that are gone.
+      for (const key of Array.from(this.sessions.keys())) {
+        if (key.startsWith('agy-')) this.sessions.delete(key);
+      }
       for (const s of res.sessions) {
         this.sessions.set(s.id, s);
       }
       collectedWorkspaces.push(...res.recentWorkspaces);
     } else if (agent === 'claude') {
-      const res = await collectClaudeSnapshot({
+      const res = await this.collectors.claude({
         fiveHourBudgetTokens: settings.claude5hBudgetTokens,
         sevenDayBudgetTokens: settings.claude7dBudgetTokens,
         oauthToken: settings.claudeOAuthToken
@@ -214,13 +306,15 @@ export class CollectorOrchestrator {
       this.snapshots.claude = res.snapshot;
       collectedWorkspaces.push(...res.recentWorkspaces);
     } else if (agent === 'dsh') {
-      const snap = collectDshSnapshot({
+      const snap = this.collectors.dsh({
         ceilingCny: settings.dshCeilingCny,
         enabled: settings.enabledAgents.dsh
       });
       this.snapshots.dsh = snap;
     }
+  }
 
+  private afterCollect(agent: AgentId, collectedWorkspaces: string[]): void {
     if (collectedWorkspaces.length > 0) {
       const merged = new Set([...collectedWorkspaces, ...this.recentWorkspaces]);
       this.recentWorkspaces = Array.from(merged).slice(0, 15);
@@ -230,14 +324,21 @@ export class CollectorOrchestrator {
       }
     }
 
-    // Low quota check (<15%)
+    // Low quota check (<15%). Alert once per dip: re-arm only after the agent
+    // recovers above 20%, so a dismissed toast doesn't come back on every log write.
     const currentSnap = this.snapshots[agent];
+    const pct = currentSnap.bottleneckPercent;
+    if (pct !== null && pct >= LOW_QUOTA_REARM_PERCENT) {
+      this.lowQuotaAlerted.delete(agent);
+    }
     if (
       currentSnap.enabled &&
-      currentSnap.bottleneckPercent !== null &&
-      currentSnap.bottleneckPercent < 15 &&
-      !this.activeAlert
+      pct !== null &&
+      pct < LOW_QUOTA_PERCENT &&
+      !this.lowQuotaAlerted.has(agent) &&
+      (!this.activeAlert || this.activeAlert.kind === 'completed')
     ) {
+      this.lowQuotaAlerted.add(agent);
       this.pushAlert({
         id: `low-${agent}-${Math.floor(Date.now() / 600_000)}`,
         agent,
@@ -246,12 +347,29 @@ export class CollectorOrchestrator {
         message:
           agent === 'dsh' && typeof currentSnap.balanceCny === 'number'
             ? `账户余额仅剩 ¥${currentSnap.balanceCny.toFixed(2)}`
-            : `当前短板余量仅剩 ${currentSnap.bottleneckPercent.toFixed(1)}%`,
+            : `当前短板余量仅剩 ${pct.toFixed(1)}%`,
         createdAtMs: Date.now()
       });
     }
 
+    this.pruneSessions();
     this.emitChange();
+  }
+
+  /** Hook and window sessions accumulate over days of uptime; keep the map bounded. */
+  private pruneSessions(nowMs = Date.now()): void {
+    for (const [key, s] of this.sessions) {
+      if (key.startsWith('win-')) continue; // tied to live windows, pruned in updateHwndWindows
+      if (nowMs - s.updatedAtMs > SESSION_MAX_AGE_MS) this.sessions.delete(key);
+    }
+    if (this.sessions.size > MAX_TRACKED_SESSIONS) {
+      const oldestFirst = Array.from(this.sessions.entries())
+        .filter(([key]) => !key.startsWith('win-'))
+        .sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
+      for (const [key] of oldestFirst.slice(0, Math.max(0, this.sessions.size - MAX_TRACKED_SESSIONS))) {
+        this.sessions.delete(key);
+      }
+    }
   }
 
   private normalizeChannelId(workspacePath: string): string {
@@ -300,6 +418,7 @@ export class CollectorOrchestrator {
     if (input.cwd) {
       this.db.ensureChannel(this.normalizeChannelId(input.cwd), `#${path.basename(input.cwd)}`, input.cwd);
     }
+    this.pruneSessions(now);
 
     const agentEnabled = Boolean(this.db.getSettings().enabledAgents[input.agent]);
     if (agentEnabled && input.event === 'waiting_approval') {
@@ -381,10 +500,23 @@ export class CollectorOrchestrator {
 
   pushAlert(alert: AlertToast): void {
     this.activeAlert = alert;
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
+    // "Turn finished" is informational: let it go away by itself. Left up, it also
+    // blocked every later low-quota warning until someone closed it.
+    if (alert.kind === 'completed') {
+      this.alertTimer = setTimeout(() => {
+        this.alertTimer = null;
+        if (this.activeAlert?.id === alert.id) this.dismissAlert();
+      }, COMPLETED_ALERT_MS);
+      this.alertTimer.unref?.();
+    }
     this.emitChange();
   }
 
   dismissAlert(): void {
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
     this.activeAlert = null;
     this.emitChange();
   }

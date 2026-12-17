@@ -17,6 +17,10 @@ function playSoftApprovalChime() {
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    // Chromium caps live AudioContexts; close each one once the chime ends.
+    osc.onended = () => {
+      void ctx.close().catch(() => undefined);
+    };
     osc.start();
     osc.stop(ctx.currentTime + 0.26);
   } catch {
@@ -35,12 +39,19 @@ export const AlertBubble: React.FC<{ alert: AlertToast; soundEnabled: boolean }>
   }, [alert.id, alert.kind, soundEnabled]);
 
   const handleJump = async () => {
-    await window.agentFlyout.focusWindow({
-      hwnd: alert.hwnd,
-      agent: alert.agent,
-      workspacePath: alert.workspacePath
-    });
+    let focused = false;
+    try {
+      focused = await window.agentFlyout.focusWindow({
+        hwnd: alert.hwnd,
+        agent: alert.agent,
+        workspacePath: alert.workspacePath
+      });
+    } catch {
+      focused = false;
+    }
     await window.agentFlyout.dismissAlert();
+    // The agent window may be gone or minimised to tray; open the panel so the click still leads somewhere.
+    if (!focused) await window.agentFlyout.setWindowMode('flyout');
   };
 
   return (
@@ -57,6 +68,7 @@ export const AlertBubble: React.FC<{ alert: AlertToast; soundEnabled: boolean }>
           style={{ width: 20, height: 20, flexShrink: 0 }}
           onClick={() => void window.agentFlyout.dismissAlert()}
           title="关闭提醒"
+          aria-label="关闭提醒"
         >
           <UiIcon name="close" size={12} />
         </button>
@@ -65,7 +77,11 @@ export const AlertBubble: React.FC<{ alert: AlertToast; soundEnabled: boolean }>
         {alert.message}
       </div>
       <div className="alert-actions">
-        <button className="btn sm primary" onClick={() => void handleJump()}>
+        <button
+          className="btn sm primary"
+          onClick={() => void handleJump()}
+          title="切到对应的 Agent 窗口；找不到窗口时打开面板"
+        >
           跳转窗口
         </button>
         <button

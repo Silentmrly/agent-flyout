@@ -143,6 +143,8 @@ export interface GitGlanceInfo {
   untrackedCount: number;
   stagedCount: number;
   files: Array<{ status: string; path: string }>;
+  /** All changed files; `files` is capped for display. */
+  totalFileCount?: number;
   diffStat: string;
   error?: string;
 }

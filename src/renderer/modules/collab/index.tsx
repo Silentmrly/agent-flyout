@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { errorText, workspaceLabels } from '../../../shared/format';
 import type { AgentId, CollabMessage } from '../../../shared/types';
 import { AgentIcon } from '../../components/AgentIcon';
 import { RichText } from '../../components/RichText';
-import { ToggleSwitch, UiIcon } from '../../components/UiPrimitives';
+import { ConfirmIconButton, ToggleSwitch, UiIcon } from '../../components/UiPrimitives';
+import { usePersistentState } from '../../components/usePersistentState';
+import { channelIdForWorkspace, clearQueuedCollabDraft, peekQueuedCollabDraft } from '../../components/collabHandoff';
 import { registerWidgetModule, type WidgetModuleProps } from '../registry';
 
 const SENDER_NAMES: Record<string, string> = {
@@ -42,12 +45,20 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
     state.channels.find(c => c.unreadCount > 0)?.id ||
     '#global';
 
-  const [channelId, setChannelId] = useState<string>(defaultChannel);
+  // Text handed over from another tab (e.g. a prompt template) opens in its channel's composer.
+  const queuedRef = useRef(peekQueuedCollabDraft());
+  const [channelId, setChannelId] = useState<string>(() =>
+    queuedRef.current ? channelIdForWorkspace(state.channels, queuedRef.current.workspacePath) : defaultChannel
+  );
   const [messages, setMessages] = useState<CollabMessage[]>([]);
-  const [targetAgent, setTargetAgent] = useState<AgentId | 'all'>('codex');
+  // Draft (per channel) and target survive switching tabs or collapsing the panel.
+  const [targetAgent, setTargetAgent] = usePersistentState<AgentId | 'all'>('collab:target', 'codex');
   const [requestReply, setRequestReply] = useState(true);
+  // Write permission is one-shot: it applies to the next message only and resets after sending,
+  // so a message sent later never silently inherits write access.
   const [allowWrite, setAllowWrite] = useState(false);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = usePersistentState<string>(`collab:draft:${channelId}`, '');
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -65,11 +76,27 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
       const sig = (arr: CollabMessage[]) => arr.map(m => `${m.id}:${m.status}:${m.content.length}`).join(',');
       setMessages(prev => (sig(prev) === sig(list) ? prev : list));
     } catch (err) {
-      if (seq === loadSeqRef.current) setErrorMsg(`读取消息失败：${(err as Error)?.message || err}`);
+      if (seq === loadSeqRef.current) setErrorMsg(`读取消息失败：${errorText(err)}`);
     }
   };
 
   useEffect(() => {
+    const queued = queuedRef.current;
+    if (!queued) return;
+    queuedRef.current = null;
+    clearQueuedCollabDraft();
+    setDraft(draft.trim() ? `${draft.trimEnd()}\n\n${queued.text}` : queued.text);
+    setNotice('模板已放入输入框，确认 @目标 后再发送。');
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }, []);
+
+  const skipWorkspaceSyncRef = useRef(Boolean(queuedRef.current));
+  useEffect(() => {
+    // Don't yank a handed-over draft away to the header's workspace channel on open.
+    if (skipWorkspaceSyncRef.current) {
+      skipWorkspaceSyncRef.current = false;
+      return;
+    }
     if (state.settings.activeWorkspace) {
       const matched = state.channels.find(c => c.workspacePath === state.settings.activeWorkspace);
       if (matched) setChannelId(matched.id);
@@ -92,7 +119,13 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
     stickToBottomRef.current = true;
     seenIdsRef.current = new Set();
     setConfirmClear(false);
+    setAllowWrite(false);
   }, [channelId]);
+
+  // Write access only means something when an agent is actually woken.
+  useEffect(() => {
+    if (!requestReply) setAllowWrite(false);
+  }, [requestReply]);
 
   // Auto-scroll only when the user is already reading the latest messages.
   useEffect(() => {
@@ -131,7 +164,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
     try {
       await fn();
     } catch (err) {
-      setErrorMsg(`操作失败：${(err as Error)?.message || err}`);
+      setErrorMsg(`操作失败：${errorText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -146,9 +179,10 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
         kind: 'chat',
         content: draft.trim(),
         requestReply,
-        allowWrite
+        allowWrite: requestReply && allowWrite
       });
       setDraft('');
+      setAllowWrite(false);
       stickToBottomRef.current = true;
       await loadMsgs(channelId);
     });
@@ -156,33 +190,38 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
   const handleHandoff = async (kind: 'diff' | 'error' | 'consult') => {
     const activeCh = state.channels.find(c => c.id === channelId);
     const ws = activeCh?.workspacePath || state.settings.activeWorkspace || '';
+    // Check preconditions before touching the board: these used to post a placeholder
+    // message (and for errors even wake an agent) with nothing for it to work on.
+    if (kind === 'diff' && !ws) {
+      setErrorMsg('还没有绑定工作区：先在顶部选择项目工作区，或切到该项目的频道，再抓 Diff。');
+      return;
+    }
+    if (kind === 'error' && !draft.trim()) {
+      setNotice('先把报错日志粘贴到下方输入框，再点「打包报错排错」。');
+      textareaRef.current?.focus();
+      return;
+    }
+    // Consult wakes all three agents at once; without a question it only burns three quotas.
+    if (kind === 'consult' && !draft.trim()) {
+      setNotice('先在下方输入框写下要会诊的问题，再点「多端会诊」。');
+      textareaRef.current?.focus();
+      return;
+    }
     await runBusy(async () => {
       if (kind === 'diff') {
-        if (!ws) {
-          await window.agentFlyout.postCollabMessage({
-            channelId,
-            targetAgent,
-            kind: 'handoff_diff',
-            content: '未绑定具体工作区目录，请先在顶部下拉选择项目工作区后再抓 Git Diff。',
-            requestReply: false,
-            allowWrite: false
-          });
-        } else {
-          await window.agentFlyout.captureAndSendGitDiff(channelId, ws, targetAgent);
-        }
+        await window.agentFlyout.captureAndSendGitDiff(channelId, ws, targetAgent);
       } else if (kind === 'error') {
-        const pasted = draft.trim() || '（请将最近报错粘贴在下方输入栏中，再点击发给目标 Agent 排错）';
         await window.agentFlyout.postCollabMessage({
           channelId,
           targetAgent,
           kind: 'handoff_error',
-          content: `[报错排错请求]\n${pasted}`,
+          content: `[报错排错请求]\n${draft.trim()}`,
           requestReply,
           allowWrite: false
         });
-        if (draft.trim()) setDraft('');
+        setDraft('');
       } else {
-        const topic = draft.trim() || '请各端结合当前上下文给出架构方案评估与风险清单。';
+        const topic = draft.trim();
         await window.agentFlyout.postCollabMessage({
           channelId,
           targetAgent: 'all',
@@ -191,7 +230,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
           requestReply: true,
           allowWrite: false
         });
-        if (draft.trim()) setDraft('');
+        setDraft('');
       }
       stickToBottomRef.current = true;
       await loadMsgs(channelId);
@@ -199,6 +238,11 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
   };
 
   const activeChannel = state.channels.find(c => c.id === channelId);
+  // Same disambiguation as the header: two "#app" channels show their parent folder.
+  const channelPaths = state.channels.map(c => c.workspacePath).filter((p): p is string => Boolean(p));
+  const channelLabels = workspaceLabels(channelPaths);
+  const channelLabel = (ch: { name: string; workspacePath: string | null }) =>
+    ch.workspacePath ? `#${channelLabels.get(ch.workspacePath) || ch.name.replace(/^#/, '')}` : ch.name;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -210,10 +254,15 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
             style={{ maxWidth: 210 }}
             value={channelId}
             onChange={e => setChannelId(e.target.value)}
+            title={activeChannel?.workspacePath || '全局频道'}
+            aria-label="协作频道"
           >
+            {!activeChannel && channelId !== '#global' && (
+              <option value={channelId}>#{channelId.split(/[\\/]/).filter(Boolean).pop() || channelId}</option>
+            )}
             {state.channels.map(ch => (
-              <option key={ch.id} value={ch.id}>
-                {ch.name}
+              <option key={ch.id} value={ch.id} title={ch.workspacePath || undefined}>
+                {channelLabel(ch)}
                 {ch.unreadCount > 0 ? ` (${ch.unreadCount})` : ''}
               </option>
             ))}
@@ -255,15 +304,30 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
 
         {/* 3 Quick Handoff Cards */}
         <div className="row-wrap" style={{ gap: 6 }}>
-          <button className="btn sm" disabled={busy} onClick={() => void handleHandoff('diff')}>
+          <button
+            className="btn sm"
+            disabled={busy}
+            onClick={() => void handleHandoff('diff')}
+            title="抓取当前工作区未提交的 Git Diff，发给 @目标 做只读审查"
+          >
             <UiIcon name="git" size={12} />
             抓 Diff 求审查
           </button>
-          <button className="btn sm" disabled={busy} onClick={() => void handleHandoff('error')}>
+          <button
+            className="btn sm"
+            disabled={busy}
+            onClick={() => void handleHandoff('error')}
+            title="把输入框里粘贴的报错发给 @目标 排查"
+          >
             <UiIcon name="radar" size={12} />
             打包报错排错
           </button>
-          <button className="btn sm" disabled={busy} onClick={() => void handleHandoff('consult')}>
+          <button
+            className="btn sm"
+            disabled={busy}
+            onClick={() => void handleHandoff('consult')}
+            title="同时唤醒三端，就输入框里写的问题各自给出意见（会消耗三端额度）"
+          >
             <UiIcon name="sparkle" size={12} />
             多端会诊
           </button>
@@ -275,14 +339,12 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
             {state.writeLocks.map(l => (
               <span key={l.workspacePath} className="badge-pill warn">
                 {l.holderAgent}@{l.workspacePath.split(/[\\/]/).pop()}
-                <button
-                  className="icon-btn sm"
-                  style={{ width: 16, height: 16, fontSize: 10 }}
-                  onClick={() => void window.agentFlyout.forceUnlockWorkspace(l.workspacePath)}
-                  title="强制释放目录写锁"
-                >
-                  ×
-                </button>
+                <ConfirmIconButton
+                  icon="close"
+                  title={`强制释放 ${l.workspacePath} 的写锁（${l.holderAgent} 可能仍在改文件）`}
+                  confirmLabel="确认释放"
+                  onConfirm={() => window.agentFlyout.forceUnlockWorkspace(l.workspacePath)}
+                />
               </span>
             ))}
           </div>
@@ -422,15 +484,21 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
             <span>自动唤醒回复</span>
           </label>
           <label
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
-            title="默认采用只读参谋模式；勾选后在获取目录写互斥锁时允许改代码"
+            className={`write-toggle ${allowWrite ? 'armed' : ''}`}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: requestReply ? 'pointer' : 'not-allowed' }}
+            title={
+              requestReply
+                ? '默认只读参谋。打开后仅对下一条消息生效：目标端拿到目录写锁时可以改代码，发送后自动关闭。'
+                : '需先打开「自动唤醒回复」'
+            }
           >
-            <ToggleSwitch size="sm" checked={allowWrite} onChange={setAllowWrite} />
+            <ToggleSwitch size="sm" checked={allowWrite} onChange={setAllowWrite} disabled={!requestReply} />
             <span>允许改代码</span>
           </label>
         </div>
 
         <textarea
+          ref={textareaRef}
           className="textarea-box"
           rows={3}
           placeholder="输入指令或粘贴报错日志（发送前自动脱敏密钥；最多自动往返 2 轮熔断）..."
@@ -444,10 +512,16 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
           }}
         />
         <div className="row-between">
-          <span className="muted">Ctrl+Enter 发送 · 默认只读参谋</span>
-          <button className="btn primary" disabled={busy || !draft.trim()} onClick={() => void handleSend()}>
+          <span className={allowWrite ? 'write-hint' : 'muted'}>
+            {allowWrite ? '本条消息将授权改代码，发送后自动恢复只读' : 'Ctrl+Enter 发送 · 默认只读参谋'}
+          </span>
+          <button
+            className={`btn ${allowWrite ? 'danger' : 'primary'}`}
+            disabled={busy || !draft.trim()}
+            onClick={() => void handleSend()}
+          >
             <UiIcon name="send" size={12} />
-            {requestReply ? '发送并呼叫' : '写入黑板'}
+            {!requestReply ? '写入黑板' : allowWrite ? '发送并授权改代码' : '发送并呼叫'}
           </button>
         </div>
       </div>

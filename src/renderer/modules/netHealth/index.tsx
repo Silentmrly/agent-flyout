@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { errorText } from '../../../shared/format';
 import { UiIcon } from '../../components/UiPrimitives';
 import { registerWidgetModule, type WidgetModuleProps } from '../registry';
 
@@ -29,7 +30,7 @@ const NetHealthModule: React.FC<WidgetModuleProps> = ({ state }) => {
     try {
       await window.agentFlyout.probeNetHealth();
     } catch (err) {
-      setErrorMsg(`测速失败：${(err as Error)?.message || err}`);
+      setErrorMsg(`测速失败：${errorText(err)}`);
     } finally {
       setProbing(false);
     }

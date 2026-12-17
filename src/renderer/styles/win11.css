@@ -2016,3 +2016,24 @@ select.input-box {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* --- Collab composer: make one-shot write permission impossible to miss --- */
+.write-toggle.armed {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.write-hint {
+  font-size: 11px;
+  color: var(--danger);
+}
+
+/* Quota data that has not refreshed for a while */
+.stale-text {
+  color: var(--warning);
+}
+
+.badge-pill .icon-btn.confirm-btn {
+  height: 16px;
+  min-width: 16px;
+}

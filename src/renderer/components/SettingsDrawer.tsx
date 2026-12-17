@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
+import { errorText } from '../../shared/format';
 import { getVisibleAgentIds } from '../../shared/quotaRings';
 import type { AgentId, FullStatePayload } from '../../shared/types';
 import { getAllAvailableModules } from '../modules/registry';
 import { AgentBadgeTile } from './AgentIcon';
-import { SegmentedControl, ToggleSwitch, UiIcon } from './UiPrimitives';
+import { ConfirmButton, SegmentedControl, ToggleSwitch, UiIcon } from './UiPrimitives';
 
 const AGENT_TOGGLE_ITEMS: Array<{ id: AgentId; label: string; desc: string }> = [
   { id: 'claude', label: 'Claude', desc: '5h 与 7天双环监控 / 本地日志测算' },
@@ -57,6 +58,42 @@ export const SettingsDrawer: React.FC<Props> = ({ state, onClose }) => {
   const allModules = getAllAvailableModules();
   const [oauthInput, setOauthInput] = useState(settings.claudeOAuthToken || '');
   const [mountBusy, setMountBusy] = useState(false);
+  const [mountResult, setMountResult] = useState<{ ok: boolean; text: string } | null>(null);
+  useEffect(() => {
+    if (!mountResult) return;
+    const t = window.setTimeout(() => setMountResult(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [mountResult]);
+  // Mount / restore used to swallow failures: a failed write looked exactly like success.
+  const runMount = async (action: 'mount' | 'restore') => {
+    setMountBusy(true);
+    setMountResult(null);
+    try {
+      if (action === 'mount') {
+        const st = await window.agentFlyout.mountConfigs();
+        const missing = [
+          !st.claudeMounted && 'Claude',
+          !st.codexMounted && 'Codex',
+          !st.antigravityMounted && 'Antigravity'
+        ].filter(Boolean);
+        setMountResult(
+          missing.length === 0
+            ? { ok: true, text: '三端都已挂载，原配置已自动备份。' }
+            : { ok: false, text: `${missing.join('、')} 没有挂载成功，可能未安装或配置文件不可写。` }
+        );
+      } else {
+        await window.agentFlyout.restoreConfigs();
+        setMountResult({ ok: true, text: '已还原为挂载前的原始配置。' });
+      }
+    } catch (err) {
+      setMountResult({
+        ok: false,
+        text: `${action === 'mount' ? '挂载' : '还原'}失败：${errorText(err)}`
+      });
+    } finally {
+      setMountBusy(false);
+    }
+  };
   const [scaleDraft, setScaleDraft] = useState(settings.scale);
 
   useEffect(() => {
@@ -265,35 +302,18 @@ export const SettingsDrawer: React.FC<Props> = ({ state, onClose }) => {
           自动备份原配置并链式保留 Codex 现有 <code>computer-use</code> notify 钩子，可随时无损还原。
         </div>
         <div className="row-wrap">
-          <button
-            className="btn sm primary"
-            disabled={mountBusy}
-            onClick={async () => {
-              setMountBusy(true);
-              try {
-                await window.agentFlyout.mountConfigs();
-              } finally {
-                setMountBusy(false);
-              }
-            }}
-          >
+          <button className="btn sm primary" disabled={mountBusy} onClick={() => void runMount('mount')}>
             一键安全挂载
           </button>
-          <button
-            className="btn sm"
+          <ConfirmButton
+            label="无损还原配置"
+            confirmLabel="确认还原?"
+            title="把 Claude / Codex / Antigravity 配置还原为挂载前的备份"
             disabled={mountBusy}
-            onClick={async () => {
-              setMountBusy(true);
-              try {
-                await window.agentFlyout.restoreConfigs();
-              } finally {
-                setMountBusy(false);
-              }
-            }}
-          >
-            无损还原配置
-          </button>
+            onConfirm={() => runMount('restore')}
+          />
         </div>
+        {mountResult && <div className={`inline-alert ${mountResult.ok ? '' : 'danger'}`}>{mountResult.text}</div>}
       </div>
 
       {/* Optional Claude OAuth Token & Local Budget Thresholds */}
@@ -380,9 +400,12 @@ export const SettingsDrawer: React.FC<Props> = ({ state, onClose }) => {
 
       <div className="row-between" style={{ paddingTop: 2 }}>
         <span className="muted">Agent Flyout v0.1.0</span>
-        <button className="btn sm danger" onClick={() => window.agentFlyout.quitApp()}>
-          退出程序
-        </button>
+        <ConfirmButton
+          label="退出程序"
+          confirmLabel="确认退出?"
+          title="退出后悬浮胶囊和 MCP 协作中心都会停止"
+          onConfirm={() => window.agentFlyout.quitApp()}
+        />
       </div>
     </div>
   );

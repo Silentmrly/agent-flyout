@@ -11,6 +11,7 @@
     "dev:renderer": "vite",
     "start": "electron .",
     "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.json --noEmit",
     "package:win": "pnpm run build && electron-builder --win portable dir"
   },
   "dependencies": {

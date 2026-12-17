@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { errorText, workspaceLabels } from '../../../shared/format';
+import { queueCollabDraft } from '../../components/collabHandoff';
 import type { AgentId, PromptTemplate } from '../../../shared/types';
 import { AgentBadgeTile } from '../../components/AgentIcon';
 import { ConfirmIconButton, UiIcon } from '../../components/UiPrimitives';
@@ -20,6 +22,16 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [selectedWs, setSelectedWs] = useState(state.settings.activeWorkspace || state.recentWorkspaces[0] || '');
   const statusTimer = useRef<number | undefined>(undefined);
+  const wsLabels = workspaceLabels(state.recentWorkspaces);
+  const unsavedNewRef = useRef<{ title: string; body: string }>({ title: '', body: '' });
+
+  /** Leave edit mode and bring back whatever new template was being typed before. */
+  const exitEdit = () => {
+    setEditingId(null);
+    setNewTitle(unsavedNewRef.current.title);
+    setNewBody(unsavedNewRef.current.body);
+    unsavedNewRef.current = { title: '', body: '' };
+  };
 
   // One shared timer: a newer message is never cleared early by an older timeout.
   const flash = (text: string, tone: 'ok' | 'danger' = 'ok', ms = 2600) => {
@@ -34,7 +46,7 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
     window.agentFlyout
       .getPrompts()
       .then(setPrompts)
-      .catch(err => flash(`读取模板失败：${(err as Error)?.message || err}`, 'danger'));
+      .catch(err => flash(`读取模板失败：${errorText(err)}`, 'danger'));
   }, []);
 
   useEffect(() => {
@@ -50,7 +62,7 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
       const res = await window.agentFlyout.launchAgent(agent, selectedWs || null);
       flash(res.ok ? `已拉起 ${LAUNCH_LABELS[agent]}` : `启动失败：${res.error || '未知错误'}`, res.ok ? 'ok' : 'danger', 3200);
     } catch (err) {
-      flash(`启动失败：${(err as Error)?.message || err}`, 'danger', 3200);
+      flash(`启动失败：${errorText(err)}`, 'danger', 3200);
     } finally {
       setLaunching(null);
     }
@@ -67,24 +79,23 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
         : [...prompts, { id: `p-${Date.now()}`, title: newTitle.trim(), category: 'Custom', body: newBody.trim() }];
       setPrompts(await window.agentFlyout.savePrompts(updated));
       flash(editingId ? '已保存修改' : '已添加模板');
-      setEditingId(null);
-      setNewTitle('');
-      setNewBody('');
+      if (editingId) {
+        exitEdit();
+      } else {
+        setNewTitle('');
+        setNewBody('');
+      }
     } catch (err) {
-      flash(`保存失败：${(err as Error)?.message || err}`, 'danger');
+      flash(`保存失败：${errorText(err)}`, 'danger');
     }
   };
 
   const handleDeletePrompt = async (id: string) => {
-    if (editingId === id) {
-      setEditingId(null);
-      setNewTitle('');
-      setNewBody('');
-    }
+    if (editingId === id) exitEdit();
     try {
       setPrompts(await window.agentFlyout.savePrompts(prompts.filter(p => p.id !== id)));
     } catch (err) {
-      flash(`删除失败：${(err as Error)?.message || err}`, 'danger');
+      flash(`删除失败：${errorText(err)}`, 'danger');
     }
   };
 
@@ -103,11 +114,13 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
           className="input-box"
           value={selectedWs}
           onChange={e => setSelectedWs(e.target.value)}
+          title={selectedWs || '在用户主目录启动'}
+          aria-label="启动目录"
         >
           <option value="">默认用户目录</option>
           {state.recentWorkspaces.map(ws => (
-            <option key={ws} value={ws}>
-              {ws}
+            <option key={ws} value={ws} title={ws}>
+              {wsLabels.get(ws) || ws}
             </option>
           ))}
         </select>
@@ -148,7 +161,10 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
                   <button
                     className="icon-btn sm"
                     title="编辑模板"
+                    aria-label={`编辑模板「${p.title}」`}
                     onClick={() => {
+                      // Keep a half-typed new template aside instead of overwriting it.
+                      if (!editingId) unsavedNewRef.current = { title: newTitle, body: newBody };
                       setEditingId(p.id);
                       setNewTitle(p.title);
                       setNewBody(p.body);
@@ -169,24 +185,16 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
                   </button>
                   <button
                     className="btn sm primary"
-                    onClick={async () => {
-                      try {
-                        await window.agentFlyout.postCollabMessage({
-                          channelId: selectedWs || '#global',
-                          targetAgent: 'all',
-                          kind: 'handoff_consult',
-                          content: p.body,
-                          requestReply: false,
-                          allowWrite: false
-                        });
-                        onSwitchModule('collab');
-                      } catch (err) {
-                        flash(`发送失败：${(err as Error)?.message || err}`, 'danger');
-                      }
+                    title="放进协作室输入框，选好 @目标 再发送（不会直接发出或唤醒 Agent）"
+                    onClick={() => {
+                      // Used to post straight to the board as a 3-agent consult; now it lands in the
+                      // composer so the user can edit it and pick who to ask first.
+                      queueCollabDraft(selectedWs || null, p.body);
+                      onSwitchModule('collab');
                     }}
                   >
                     <UiIcon name="send" size={11} />
-                    发协作室
+                    放入协作室
                   </button>
                   <ConfirmIconButton icon="trash" title="删除模板" onConfirm={() => handleDeletePrompt(p.id)} />
                 </div>
@@ -225,11 +233,7 @@ const LauncherModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) 
             {editingId && (
               <button
                 className="btn sm ghost"
-                onClick={() => {
-                  setEditingId(null);
-                  setNewTitle('');
-                  setNewBody('');
-                }}
+                onClick={exitEdit}
               >
                 取消
               </button>

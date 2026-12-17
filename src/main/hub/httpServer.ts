@@ -7,6 +7,33 @@ import { CollectorOrchestrator } from '../collectors/orchestrator';
 import { CollabStore } from './collabStore';
 import { WakeDispatcher } from './wakeDispatcher';
 
+const HTTP_AGENT_IDS = ['claude', 'codex', 'antigravity'] as const;
+type HttpAgentId = (typeof HTTP_AGENT_IDS)[number];
+const AGENT_MESSAGE_KINDS: CollabMessageKind[] = ['chat', 'handoff_diff', 'handoff_error', 'handoff_consult'];
+
+function parseAgentId(value: unknown): HttpAgentId | null {
+  return typeof value === 'string' && (HTTP_AGENT_IDS as readonly string[]).includes(value)
+    ? (value as HttpAgentId)
+    : null;
+}
+
+function parseTargetAgent(value: unknown): AgentId | 'all' | null {
+  if (value === 'all') return 'all';
+  return parseAgentId(value);
+}
+
+function parseAgentKind(value: unknown): CollabMessageKind {
+  return typeof value === 'string' && (AGENT_MESSAGE_KINDS as string[]).includes(value)
+    ? (value as CollabMessageKind)
+    : 'chat';
+}
+
+function clampInt(raw: string | null, fallback: number, min: number, max: number): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || raw === null || raw === '') return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 export class LocalHubServer {
   private server: http.Server | null = null;
   private port = 0;
@@ -103,6 +130,24 @@ export class LocalHubServer {
     res.end(JSON.stringify(payload));
   }
 
+  /**
+   * Work out the turn count server-side. Agents are not trusted to report it: the MCP
+   * tool never sent one, so every agent post used to restart at turn 0 and the 2-turn
+   * circuit breaker could never trip on an agent-to-agent loop.
+   */
+  private resolveChainTurn(sender: AgentId, requestedChainId?: string): { chainId?: string; autoTurnCount: number } {
+    const known = requestedChainId ? this.collabStore.getChainTurnCount(requestedChainId) : null;
+    const active = this.wakeDispatcher.getActiveWakeFor(sender);
+    if (known !== null) {
+      return { chainId: requestedChainId, autoTurnCount: Math.max(known, active?.turnCount ?? 0) };
+    }
+    if (active) {
+      return { chainId: active.chainId, autoTurnCount: active.turnCount };
+    }
+    // Unknown or missing chain and no wake in progress: this starts a new conversation.
+    return { chainId: undefined, autoTurnCount: 0 };
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url || '/', `http://127.0.0.1:${this.port || 80}`);
 
@@ -160,7 +205,7 @@ export class LocalHubServer {
 
       if (req.method === 'GET' && url.pathname === '/api/board/messages') {
         const channel = url.searchParams.get('channel') || '#global';
-        const limit = Number(url.searchParams.get('limit') || 30);
+        const limit = clampInt(url.searchParams.get('limit'), 30, 1, 200);
         const ch = this.collabStore.resolveChannel(channel);
         const messages = this.collabStore.listMessages(ch.id, limit);
         return this.sendJson(res, 200, { channel: ch, messages, writeLocks: this.collabStore.listWriteLocks() });
@@ -169,36 +214,44 @@ export class LocalHubServer {
       if (req.method === 'POST' && url.pathname === '/api/board/messages') {
         const body = await this.readJsonBody(req);
         const channel = typeof body.channel === 'string' ? body.channel : '#global';
-        const sender = String(body.sender || 'user') as AgentId | 'user' | 'system';
-        const targetAgent = body.targetAgent ? (String(body.targetAgent) as AgentId | 'all') : null;
+        // This endpoint is only reached by agents (MCP server). The human uses IPC, so
+        // an HTTP caller may never claim to be the user or the system.
+        const sender = parseAgentId(body.sender);
+        if (!sender) {
+          return this.sendJson(res, 400, { error: 'sender must be one of claude, codex, antigravity' });
+        }
+        const targetAgent = parseTargetAgent(body.targetAgent);
         const content = String(body.content || '');
         if (!content.trim()) {
           return this.sendJson(res, 400, { error: 'content is required' });
         }
+        const { chainId, autoTurnCount } = this.resolveChainTurn(
+          sender,
+          typeof body.chainId === 'string' && body.chainId ? body.chainId : undefined
+        );
         const msg = this.collabStore.postMessage({
           channel,
           sender,
           targetAgent,
-          kind: (body.kind as CollabMessageKind) || 'chat',
+          kind: parseAgentKind(body.kind),
           content,
           requestReply: Boolean(body.requestReply),
-          allowWrite: Boolean(body.allowWrite),
-          autoTurnCount: Number(body.autoTurnCount || 0),
-          chainId: typeof body.chainId === 'string' ? body.chainId : undefined
+          // Write access is granted only by the user in the panel, never by another agent.
+          allowWrite: false,
+          autoTurnCount,
+          chainId
         });
 
         const ch = this.collabStore.resolveChannel(channel);
-        if (sender !== 'user' && sender !== 'system') {
-          this.orchestrator.pushAlert({
-            id: `collab-${msg.id}`,
-            agent: sender as AgentId,
-            kind: 'collab_mention',
-            title: `${sender.toUpperCase()} 发来协作消息`,
-            message: msg.content.replace(/\s+/g, ' ').slice(0, 90),
-            workspacePath: ch.workspacePath,
-            createdAtMs: Date.now()
-          });
-        }
+        this.orchestrator.pushAlert({
+          id: `collab-${msg.id}`,
+          agent: sender,
+          kind: 'collab_mention',
+          title: `${sender.toUpperCase()} 发来协作消息`,
+          message: msg.content.replace(/\s+/g, ' ').slice(0, 90),
+          workspacePath: ch.workspacePath,
+          createdAtMs: Date.now()
+        });
         if (msg.requestReply && msg.targetAgent) {
           void this.wakeDispatcher.dispatch(msg, ch.workspacePath);
         }
@@ -207,7 +260,8 @@ export class LocalHubServer {
 
       if (req.method === 'POST' && url.pathname === '/api/board/lock') {
         const body = await this.readJsonBody(req);
-        const agent = String(body.agent || '');
+        // 'system' may force-release any lock, so HTTP callers are limited to agent ids.
+        const agent = parseAgentId(body.agent);
         const workspacePath = String(body.workspacePath || '');
         if (!agent || !workspacePath) return this.sendJson(res, 400, { error: 'agent and workspacePath required' });
         return this.sendJson(res, 200, this.collabStore.acquireWriteLock(workspacePath, agent));
@@ -215,7 +269,8 @@ export class LocalHubServer {
 
       if (req.method === 'POST' && url.pathname === '/api/board/unlock') {
         const body = await this.readJsonBody(req);
-        const agent = String(body.agent || '');
+        // 'system' may force-release any lock, so HTTP callers are limited to agent ids.
+        const agent = parseAgentId(body.agent);
         const workspacePath = String(body.workspacePath || '');
         if (!agent || !workspacePath) return this.sendJson(res, 400, { error: 'agent and workspacePath required' });
         return this.sendJson(res, 200, this.collabStore.releaseWriteLock(workspacePath, agent));

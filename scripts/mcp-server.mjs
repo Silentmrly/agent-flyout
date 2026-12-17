@@ -72,7 +72,11 @@ const TOOLS = [
           type: 'boolean',
           description: 'Set true only when explicitly requesting an automated reply (subject to 2-turn circuit breaker).'
         },
-        chainId: { type: 'string', description: 'Optional chainId from an incoming message to preserve turn counting.' }
+        chainId: {
+          type: 'string',
+          description:
+            'chainId of the message you are answering (it is given in your wake-up prompt). Turn counting for the circuit breaker is enforced by the hub.'
+        }
       }
     }
   },

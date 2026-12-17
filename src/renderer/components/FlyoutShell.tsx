@@ -1,8 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FullStatePayload } from '../../shared/types';
 import { getRegisteredModules } from '../modules/registry';
+import { workspaceLabels } from '../../shared/format';
 import { SettingsDrawer } from './SettingsDrawer';
 import { UiIcon } from './UiPrimitives';
+import { usePersistentState } from './usePersistentState';
 
 interface Props {
   state: FullStatePayload;
@@ -18,7 +20,9 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
     [state.channels]
   );
 
-  const [activeTab, setActiveTab] = useState<string>(modules[0]?.meta.id || 'overview');
+  // Collapsing to the capsule unmounts this panel; remember the tab so reopening lands where you left off.
+  const [activeTab, setActiveTab] = usePersistentState<string>('activeTab', modules[0]?.meta.id || 'overview');
+  const wsLabels = useMemo(() => workspaceLabels(state.recentWorkspaces), [state.recentWorkspaces]);
   const [showSettings, setShowSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const dragRef = useRef<{ active: boolean; moved: boolean; startX: number; startY: number; lastX: number; lastY: number }>({
@@ -145,6 +149,22 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
 
   handleRefreshRef.current = () => void handleRefresh();
 
+  // Standard tablist keys: ←/→ move between tabs, Home/End jump to the ends; focus follows.
+  const handleTabsKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key) || modules.length === 0) return;
+    e.preventDefault();
+    const idx = Math.max(0, modules.findIndex(m => m.meta.id === activeId));
+    const next =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? modules.length - 1
+          : (idx + (e.key === 'ArrowRight' ? 1 : -1) + modules.length) % modules.length;
+    const id = modules[next].meta.id;
+    setActiveTab(id);
+    window.requestAnimationFrame(() => tabsRef.current?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.focus());
+  };
+
   return (
     <div className="flyout-shell">
       <div
@@ -161,14 +181,15 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
           <span className="flyout-logo">Agent Flyout</span>
           <select
             className="workspace-select"
+            aria-label="当前主工作区"
             value={state.settings.activeWorkspace || ''}
             onChange={e => void window.agentFlyout.updateSettings({ activeWorkspace: e.target.value || null })}
-            title="选择当前主工作区"
+            title={state.settings.activeWorkspace ? `当前主工作区：${state.settings.activeWorkspace}` : '选择当前主工作区'}
           >
             <option value="">全局视角</option>
             {state.recentWorkspaces.map(ws => (
-              <option key={ws} value={ws}>
-                {ws.split(/[\\/]/).filter(Boolean).pop() || ws}
+              <option key={ws} value={ws} title={ws}>
+                {wsLabels.get(ws) || ws}
               </option>
             ))}
           </select>
@@ -179,6 +200,7 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
             className="icon-btn"
             onClick={() => void handleRefresh()}
             title="立即刷新全部额度 (Ctrl+R)"
+            aria-label="立即刷新全部额度"
           >
             <UiIcon name="refresh" size={14} className={refreshing ? 'spin' : undefined} />
           </button>
@@ -186,13 +208,17 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
             className={`icon-btn ${state.settings.pinned ? 'active' : ''}`}
             onClick={() => void window.agentFlyout.updateSettings({ pinned: !state.settings.pinned })}
             title={state.settings.pinned ? '已图钉固定常开（点击取消）' : '图钉固定常开'}
+            aria-label="图钉固定常开"
+            aria-pressed={state.settings.pinned}
           >
             <UiIcon name="pin" size={14} />
           </button>
           <button
             className={`icon-btn ${showSettings ? 'active' : ''}`}
+            aria-pressed={showSettings}
             onClick={() => setShowSettings(v => !v)}
             title="设置与挂载管理"
+            aria-label="设置与挂载管理"
           >
             <UiIcon name="settings" size={14} />
           </button>
@@ -200,6 +226,7 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
             className="icon-btn"
             onClick={() => void window.agentFlyout.setWindowMode('capsule')}
             title="收起为悬浮胶囊 (Esc)"
+            aria-label="收起为悬浮胶囊"
           >
             <UiIcon name="collapse" size={14} />
           </button>
@@ -207,7 +234,7 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
       </div>
 
       {!showSettings && (
-        <div className="flyout-tabs" ref={tabsRef} role="tablist">
+        <div className="flyout-tabs" ref={tabsRef} role="tablist" aria-label="功能页签" onKeyDown={handleTabsKeyDown}>
           <span
             className="tab-indicator"
             aria-hidden="true"
@@ -225,6 +252,7 @@ export const FlyoutShell: React.FC<Props> = ({ state }) => {
                 key={m.meta.id}
                 role="tab"
                 aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
                 data-tab-id={m.meta.id}
                 className={`tab-btn ${isActive ? 'active' : ''}`}
                 onClick={() => setActiveTab(m.meta.id)}

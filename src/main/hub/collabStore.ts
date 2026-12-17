@@ -89,6 +89,11 @@ export class CollabStore {
     return msg;
   }
 
+  /** Highest turn count seen on a chain, or null if the chain is unknown. */
+  getChainTurnCount(chainId: string): number | null {
+    return this.db.getChainMaxTurn(chainId);
+  }
+
   updateMessageStatus(id: string, status: CollabMessage['status']): void {
     this.db.updateMessageStatus(id, status);
     this.emit();
@@ -150,6 +155,11 @@ export class CollabStore {
     this.writeLocks.delete(key);
     this.emit();
     return { ok: true };
+  }
+
+  getWriteLockHolder(workspacePath: string, nowMs = Date.now()): string | null {
+    this.pruneExpiredLocks(nowMs);
+    return this.writeLocks.get(this.normalizeWorkspaceKey(workspacePath))?.holderAgent ?? null;
   }
 
   forceReleaseWriteLock(workspacePath: string): void {
