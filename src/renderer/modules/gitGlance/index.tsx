@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { errorText } from '../../../shared/format';
 import type { AgentId, GitGlanceInfo } from '../../../shared/types';
 import { UiIcon } from '../../components/UiPrimitives';
+import { usePersistentState } from '../../components/usePersistentState';
 import { registerWidgetModule, type WidgetModuleProps } from '../registry';
 
 /** Map porcelain status codes (M, A, D, R, ??, …) to a badge tone. */
@@ -17,7 +19,7 @@ function gitStatusTone(status: string): string {
 const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule }) => {
   const ws = state.settings.activeWorkspace || state.recentWorkspaces[0] || '';
   const [info, setInfo] = useState<GitGlanceInfo | null>(null);
-  const [targetAgent, setTargetAgent] = useState<AgentId | 'all'>('codex');
+  const [targetAgent, setTargetAgent] = usePersistentState<AgentId | 'all'>('git:reviewTarget', 'codex');
   const [sending, setSending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -36,7 +38,7 @@ const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule })
       // Ignore late responses from a previously selected workspace.
       if (seq === seqRef.current) setInfo(res);
     } catch (err) {
-      if (seq === seqRef.current) setErrorMsg(`读取 Git 状态失败：${(err as Error)?.message || err}`);
+      if (seq === seqRef.current) setErrorMsg(`读取 Git 状态失败：${errorText(err)}`);
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }
@@ -60,7 +62,7 @@ const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule })
       await window.agentFlyout.captureAndSendGitDiff(ws, ws, targetAgent);
       onSwitchModule('collab');
     } catch (err) {
-      setErrorMsg(`送审失败：${(err as Error)?.message || err}`);
+      setErrorMsg(`送审失败：${errorText(err)}`);
     } finally {
       setSending(false);
     }
@@ -75,7 +77,7 @@ const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule })
         </span>
         <div className="row-wrap" style={{ gap: 6 }}>
           {info?.isRepo && <span className="badge-pill ok">分支 {info.branch}</span>}
-          <button className="btn sm" disabled={loading} onClick={() => void loadGit()}>
+          <button className="btn sm" disabled={loading || !ws} onClick={() => void loadGit()}>
             <UiIcon name="refresh" size={12} className={loading ? 'spin' : undefined} />
             刷新
           </button>
@@ -150,6 +152,9 @@ const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule })
           ) : (
             <div className="recessed-box muted">工作区干净，暂无未提交改动。</div>
           )}
+          {(info.totalFileCount ?? info.files.length) > info.files.length && (
+            <div className="muted">另有 {(info.totalFileCount ?? 0) - info.files.length} 个文件未列出</div>
+          )}
 
           <div className="row-between">
             <select
@@ -157,13 +162,19 @@ const GitGlanceModule: React.FC<WidgetModuleProps> = ({ state, onSwitchModule })
               style={{ maxWidth: 132 }}
               value={targetAgent}
               onChange={e => setTargetAgent(e.target.value as AgentId | 'all')}
+              aria-label="审查对象"
             >
               <option value="codex">@Codex 审查</option>
               <option value="antigravity">@Antigravity 审查</option>
               <option value="claude">@Claude 审查</option>
               <option value="all">@全部三端</option>
             </select>
-            <button className="btn primary" disabled={sending} onClick={() => void sendToReview()}>
+            <button
+              className="btn primary"
+              disabled={sending || info.files.length === 0}
+              title={info.files.length === 0 ? '没有未提交的改动，无需送审' : '把未提交的改动发给 @目标 做只读审查'}
+              onClick={() => void sendToReview()}
+            >
               <UiIcon name={sending ? 'refresh' : 'send'} size={12} className={sending ? 'spin' : undefined} />
               送交协作室审查 Diff
             </button>

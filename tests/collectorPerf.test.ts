@@ -232,6 +232,8 @@ describe('CollectorOrchestrator', () => {
     const p1 = orch.refreshAgent('codex');
     const p2 = orch.refreshAgent('codex');
     const p3 = orch.refreshAgent('codex');
+    // collectors start after a yield, so wait until the first run is actually blocked
+    while (calls === 0) await new Promise<void>(r => setImmediate(r));
     release();
     await Promise.all([p1, p2, p3]);
     expect(calls).toBe(2);

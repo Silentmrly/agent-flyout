@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
 /**
  * Incremental JSONL reader.
@@ -145,4 +146,34 @@ export class JsonlTailCache<S> {
       }
     }
   }
+}
+
+/** Every `*.jsonl` under `dir` (recursively) modified at or after `cutoffMs`. */
+export function listRecentJsonlFiles(
+  dir: string,
+  cutoffMs: number,
+  out: Array<{ path: string; mtimeMs: number; size: number }> = []
+): Array<{ path: string; mtimeMs: number; size: number }> {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      listRecentJsonlFiles(full, cutoffMs, out);
+    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs >= cutoffMs) {
+          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
 }

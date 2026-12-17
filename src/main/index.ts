@@ -30,7 +30,7 @@ import { WakeDispatcher } from './hub/wakeDispatcher';
 import { LocalHubServer } from './hub/httpServer';
 import { ConfigMountManager } from './integrations/configManager';
 import { McpSyncManager, type McpTargetAgent } from './integrations/mcpSync';
-import { captureGitDiffText, getGitGlance } from './integrations/gitGlance';
+import { buildDiffReviewMessage, captureGitDiff, getGitGlance } from './integrations/gitGlance';
 import { probeAllEndpoints } from './net/proxy';
 import { resolveCodexExecutable } from './collectors/codex';
 import { WindowManager } from './windowManager';
@@ -334,14 +334,18 @@ function registerIpc(): void {
   ipcMain.handle(
     'collab:sendGitDiff',
     async (_ev, channelId: string, workspacePath: string, targetAgent: AgentId | 'all') => {
-      const diff = await captureGitDiffText(workspacePath);
+      const content = buildDiffReviewMessage(path.basename(workspacePath), await captureGitDiff(workspacePath));
+      if (!content) {
+        // Don't wake an agent (and spend its quota) to review nothing.
+        throw new Error('工作区没有未提交的改动，无需送审');
+      }
       const ch = collabStore.resolveChannel(channelId || workspacePath);
       const msg = collabStore.postMessage({
         channel: ch.id,
         sender: 'user',
         targetAgent,
         kind: 'handoff_diff',
-        content: `请审查工作区 \`${path.basename(workspacePath)}\` 的当前 Git Diff 变更（仅限只读分析，指出潜在 Bug 与风险）：\n\n\`\`\`diff\n${diff}\n\`\`\``,
+        content,
         requestReply: true,
         allowWrite: false
       });

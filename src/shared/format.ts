@@ -58,3 +58,15 @@ export function workspaceLabels(paths: string[]): Map<string, string> {
   }
   return labels;
 }
+
+/**
+ * Human-readable text for an error caught in the renderer. Errors thrown in the
+ * main process arrive as "Error invoking remote method 'x:y': Error: real text";
+ * only the real text means anything to the user.
+ */
+export function errorText(err: unknown): string {
+  let text = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
+  text = text.replace(/^Error invoking remote method '[^']*':\s*/, '');
+  text = text.replace(/^(?:[A-Za-z]*Error):\s*/, '');
+  return text.trim() || '未知错误';
+}

@@ -5,7 +5,7 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import type { AgentQuotaSnapshot, DailyTokenStat, QuotaWindow } from '../../shared/types';
 import { computeBottleneckPercent, estimateTokenCostUsd, formatLocalDateKey, getLastNDaysKeys } from '../../shared/pricing';
-import { JsonlTailCache } from './jsonlTail';
+import { JsonlTailCache, listRecentJsonlFiles } from './jsonlTail';
 
 export interface CodexCollectorOptions {
   homeDir?: string;
@@ -357,34 +357,6 @@ const codexLogCache = new JsonlTailCache<CodexFileState>(
   }
 );
 
-function collectJsonlFiles(
-  dir: string,
-  cutoffMs: number,
-  out: Array<{ path: string; mtimeMs: number; size: number }> = []
-) {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectJsonlFiles(full, cutoffMs, out);
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      try {
-        const st = fs.statSync(full);
-        if (st.mtimeMs >= cutoffMs) {
-          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return out;
-}
 
 export function scanCodexLocalSessions(homeDir: string, nowMs = Date.now()): {
   latestRateLimits: { planLabel: string | null; windows: QuotaWindow[]; observedAtMs: number } | null;
@@ -407,7 +379,7 @@ export function scanCodexLocalSessions(homeDir: string, nowMs = Date.now()): {
   }
 
   const cutoffMs = nowMs - 8 * 86400_000;
-  const files = collectJsonlFiles(sessionsRoot, cutoffMs).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const files = listRecentJsonlFiles(sessionsRoot, cutoffMs).sort((a, b) => b.mtimeMs - a.mtimeMs);
   let latestRateLimits: { planLabel: string | null; windows: QuotaWindow[]; observedAtMs: number } | null = null;
   const workspacesSet = new Set<string>();
   let latestApprovalPending = false;

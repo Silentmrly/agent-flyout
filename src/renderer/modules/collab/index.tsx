@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { errorText, workspaceLabels } from '../../../shared/format';
 import type { AgentId, CollabMessage } from '../../../shared/types';
 import { AgentIcon } from '../../components/AgentIcon';
 import { RichText } from '../../components/RichText';
 import { ConfirmIconButton, ToggleSwitch, UiIcon } from '../../components/UiPrimitives';
 import { usePersistentState } from '../../components/usePersistentState';
+import { channelIdForWorkspace, clearQueuedCollabDraft, peekQueuedCollabDraft } from '../../components/collabHandoff';
 import { registerWidgetModule, type WidgetModuleProps } from '../registry';
 
 const SENDER_NAMES: Record<string, string> = {
@@ -43,7 +45,11 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
     state.channels.find(c => c.unreadCount > 0)?.id ||
     '#global';
 
-  const [channelId, setChannelId] = useState<string>(defaultChannel);
+  // Text handed over from another tab (e.g. a prompt template) opens in its channel's composer.
+  const queuedRef = useRef(peekQueuedCollabDraft());
+  const [channelId, setChannelId] = useState<string>(() =>
+    queuedRef.current ? channelIdForWorkspace(state.channels, queuedRef.current.workspacePath) : defaultChannel
+  );
   const [messages, setMessages] = useState<CollabMessage[]>([]);
   // Draft (per channel) and target survive switching tabs or collapsing the panel.
   const [targetAgent, setTargetAgent] = usePersistentState<AgentId | 'all'>('collab:target', 'codex');
@@ -70,11 +76,27 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
       const sig = (arr: CollabMessage[]) => arr.map(m => `${m.id}:${m.status}:${m.content.length}`).join(',');
       setMessages(prev => (sig(prev) === sig(list) ? prev : list));
     } catch (err) {
-      if (seq === loadSeqRef.current) setErrorMsg(`读取消息失败：${(err as Error)?.message || err}`);
+      if (seq === loadSeqRef.current) setErrorMsg(`读取消息失败：${errorText(err)}`);
     }
   };
 
   useEffect(() => {
+    const queued = queuedRef.current;
+    if (!queued) return;
+    queuedRef.current = null;
+    clearQueuedCollabDraft();
+    setDraft(draft.trim() ? `${draft.trimEnd()}\n\n${queued.text}` : queued.text);
+    setNotice('模板已放入输入框，确认 @目标 后再发送。');
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }, []);
+
+  const skipWorkspaceSyncRef = useRef(Boolean(queuedRef.current));
+  useEffect(() => {
+    // Don't yank a handed-over draft away to the header's workspace channel on open.
+    if (skipWorkspaceSyncRef.current) {
+      skipWorkspaceSyncRef.current = false;
+      return;
+    }
     if (state.settings.activeWorkspace) {
       const matched = state.channels.find(c => c.workspacePath === state.settings.activeWorkspace);
       if (matched) setChannelId(matched.id);
@@ -142,7 +164,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
     try {
       await fn();
     } catch (err) {
-      setErrorMsg(`操作失败：${(err as Error)?.message || err}`);
+      setErrorMsg(`操作失败：${errorText(err)}`);
     } finally {
       setBusy(false);
     }
@@ -179,6 +201,12 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
       textareaRef.current?.focus();
       return;
     }
+    // Consult wakes all three agents at once; without a question it only burns three quotas.
+    if (kind === 'consult' && !draft.trim()) {
+      setNotice('先在下方输入框写下要会诊的问题，再点「多端会诊」。');
+      textareaRef.current?.focus();
+      return;
+    }
     await runBusy(async () => {
       if (kind === 'diff') {
         await window.agentFlyout.captureAndSendGitDiff(channelId, ws, targetAgent);
@@ -193,7 +221,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
         });
         setDraft('');
       } else {
-        const topic = draft.trim() || '请各端结合当前上下文给出架构方案评估与风险清单。';
+        const topic = draft.trim();
         await window.agentFlyout.postCollabMessage({
           channelId,
           targetAgent: 'all',
@@ -202,7 +230,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
           requestReply: true,
           allowWrite: false
         });
-        if (draft.trim()) setDraft('');
+        setDraft('');
       }
       stickToBottomRef.current = true;
       await loadMsgs(channelId);
@@ -210,6 +238,11 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
   };
 
   const activeChannel = state.channels.find(c => c.id === channelId);
+  // Same disambiguation as the header: two "#app" channels show their parent folder.
+  const channelPaths = state.channels.map(c => c.workspacePath).filter((p): p is string => Boolean(p));
+  const channelLabels = workspaceLabels(channelPaths);
+  const channelLabel = (ch: { name: string; workspacePath: string | null }) =>
+    ch.workspacePath ? `#${channelLabels.get(ch.workspacePath) || ch.name.replace(/^#/, '')}` : ch.name;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -221,10 +254,15 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
             style={{ maxWidth: 210 }}
             value={channelId}
             onChange={e => setChannelId(e.target.value)}
+            title={activeChannel?.workspacePath || '全局频道'}
+            aria-label="协作频道"
           >
+            {!activeChannel && channelId !== '#global' && (
+              <option value={channelId}>#{channelId.split(/[\\/]/).filter(Boolean).pop() || channelId}</option>
+            )}
             {state.channels.map(ch => (
-              <option key={ch.id} value={ch.id}>
-                {ch.name}
+              <option key={ch.id} value={ch.id} title={ch.workspacePath || undefined}>
+                {channelLabel(ch)}
                 {ch.unreadCount > 0 ? ` (${ch.unreadCount})` : ''}
               </option>
             ))}
@@ -288,7 +326,7 @@ const CollabModule: React.FC<WidgetModuleProps> = ({ state }) => {
             className="btn sm"
             disabled={busy}
             onClick={() => void handleHandoff('consult')}
-            title="同时唤醒三端，就输入框里的问题各自给出意见（会消耗三端额度）"
+            title="同时唤醒三端，就输入框里写的问题各自给出意见（会消耗三端额度）"
           >
             <UiIcon name="sparkle" size={12} />
             多端会诊

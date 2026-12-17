@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { errorText } from '../../../shared/format';
 import { formatCommandArgs, parseCommandArgs } from '../../../shared/args';
 import type { UnifiedMcpEntry } from '../../../shared/types';
 import { AgentIcon } from '../../components/AgentIcon';
@@ -37,7 +38,7 @@ const McpSwitchboardModule: React.FC<WidgetModuleProps> = () => {
       setEntries(await fn());
       return true;
     } catch (err) {
-      setErrorMsg(`操作失败：${(err as Error)?.message || err}`);
+      setErrorMsg(`操作失败：${errorText(err)}`);
       return false;
     } finally {
       setPendingKey(null);

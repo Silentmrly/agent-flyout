@@ -192,6 +192,7 @@ export const ConfirmIconButton: React.FC<{
       className={`icon-btn sm confirm-btn ${armed ? 'armed' : ''}`}
       disabled={disabled}
       title={armed ? `再次点击${confirmLabel}` : title}
+      aria-label={armed ? `再次点击${confirmLabel}` : title}
       onClick={() => {
         if (!armed) {
           setArmed(true);
@@ -264,6 +265,9 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
     <input
       type="checkbox"
       className="ui-switch-input"
+      role="switch"
+      aria-checked={checked}
+      aria-label={title}
       checked={checked}
       disabled={disabled}
       onChange={e => onChange(e.target.checked)}

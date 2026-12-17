@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { AgentQuotaSnapshot, DailyTokenStat, QuotaWindow } from '../../shared/types';
 import { computeBottleneckPercent, estimateTokenCostUsd, formatLocalDateKey, getLastNDaysKeys } from '../../shared/pricing';
 import { proxiedHttpsRequest } from '../net/proxy';
-import { JsonlTailCache } from './jsonlTail';
+import { JsonlTailCache, listRecentJsonlFiles } from './jsonlTail';
 
 export interface ClaudeCollectorOptions {
   homeDir?: string;
@@ -145,34 +145,6 @@ const claudeLogCache = new JsonlTailCache<ClaudeFileState>(
   }
 );
 
-function collectJsonlFiles(
-  dir: string,
-  cutoffMs: number,
-  out: Array<{ path: string; mtimeMs: number; size: number }> = []
-) {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectJsonlFiles(full, cutoffMs, out);
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      try {
-        const st = fs.statSync(full);
-        if (st.mtimeMs >= cutoffMs) {
-          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return out;
-}
 
 function decodeClaudeProjectFolder(folderName: string): string | null {
   // Example: C--claude-work -> C:\claude-work (best effort)
@@ -207,7 +179,7 @@ export function scanClaudeLocalLogs(
 
   const cutoff7d = nowMs - 7 * 86400_000;
   const cutoff5h = nowMs - 5 * 3600_000;
-  const files = collectJsonlFiles(projectsDir, cutoff7d - 86400_000).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const files = listRecentJsonlFiles(projectsDir, cutoff7d - 86400_000).sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   const seenMsgIds = new Map<string, ClaudeUsageItem>();
   const workspacesSet = new Set<string>();

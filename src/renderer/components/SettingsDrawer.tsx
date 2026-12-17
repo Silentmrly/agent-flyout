@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { errorText } from '../../shared/format';
 import { getVisibleAgentIds } from '../../shared/quotaRings';
 import type { AgentId, FullStatePayload } from '../../shared/types';
 import { getAllAvailableModules } from '../modules/registry';
@@ -87,7 +88,7 @@ export const SettingsDrawer: React.FC<Props> = ({ state, onClose }) => {
     } catch (err) {
       setMountResult({
         ok: false,
-        text: `${action === 'mount' ? '挂载' : '还原'}失败：${(err as Error)?.message || err}`
+        text: `${action === 'mount' ? '挂载' : '还原'}失败：${errorText(err)}`
       });
     } finally {
       setMountBusy(false);

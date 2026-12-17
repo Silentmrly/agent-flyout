@@ -32,6 +32,7 @@ const DEFAULT_COLLECTORS: AgentCollectors = {
 const LOW_QUOTA_PERCENT = 15;
 const LOW_QUOTA_REARM_PERCENT = 20;
 const SESSION_MAX_AGE_MS = 24 * 3600_000;
+const COMPLETED_ALERT_MS = 12_000;
 const MAX_TRACKED_SESSIONS = 60;
 
 export class CollectorOrchestrator {
@@ -54,6 +55,7 @@ export class CollectorOrchestrator {
   private inFlight: Map<AgentId, Promise<void>> = new Map();
   private rerunRequested: Set<AgentId> = new Set();
   private lowQuotaAlerted: Set<AgentId> = new Set();
+  private alertTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly db: AppDatabase,
@@ -131,6 +133,8 @@ export class CollectorOrchestrator {
 
   stop(): void {
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
     for (const t of this.debounceTimers.values()) clearTimeout(t);
     this.debounceTimers.clear();
     for (const w of this.watchers) {
@@ -232,6 +236,10 @@ export class CollectorOrchestrator {
       return;
     }
 
+    // Collectors start with synchronous file scans; yield first so a refresh of all
+    // four agents doesn't hold the main process (and the window's IPC) in one block.
+    await new Promise<void>(resolve => setImmediate(resolve));
+
     try {
       await this.runCollector(agent, settings, collectedWorkspaces);
     } catch (err) {
@@ -328,7 +336,7 @@ export class CollectorOrchestrator {
       pct !== null &&
       pct < LOW_QUOTA_PERCENT &&
       !this.lowQuotaAlerted.has(agent) &&
-      !this.activeAlert
+      (!this.activeAlert || this.activeAlert.kind === 'completed')
     ) {
       this.lowQuotaAlerted.add(agent);
       this.pushAlert({
@@ -492,10 +500,23 @@ export class CollectorOrchestrator {
 
   pushAlert(alert: AlertToast): void {
     this.activeAlert = alert;
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
+    // "Turn finished" is informational: let it go away by itself. Left up, it also
+    // blocked every later low-quota warning until someone closed it.
+    if (alert.kind === 'completed') {
+      this.alertTimer = setTimeout(() => {
+        this.alertTimer = null;
+        if (this.activeAlert?.id === alert.id) this.dismissAlert();
+      }, COMPLETED_ALERT_MS);
+      this.alertTimer.unref?.();
+    }
     this.emitChange();
   }
 
   dismissAlert(): void {
+    if (this.alertTimer) clearTimeout(this.alertTimer);
+    this.alertTimer = null;
     this.activeAlert = null;
     this.emitChange();
   }
