@@ -1,0 +1,219 @@
+html,
+body.strip,
+#root {
+  background: transparent;
+  overflow: hidden;
+}
+
+/* While the window is catching up with a new size, content stays glued to the docked edge. */
+#root {
+  display: flex;
+  height: 100vh;
+  align-items: flex-start;
+}
+#root:has([data-side='right']) {
+  justify-content: flex-end;
+}
+#root:has([data-above]) {
+  align-items: flex-end;
+}
+
+.strip-root {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: max-content;
+}
+.strip-root[data-side='right'] {
+  align-items: flex-end;
+}
+.strip-root[data-above] {
+  flex-direction: column-reverse;
+}
+
+.bar {
+  position: relative;
+  display: flex;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  outline-offset: -3px;
+}
+.bar-bar {
+  height: 46px;
+  padding: 0 5px;
+  border-radius: 13px;
+}
+
+.cell {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 0 9px;
+}
+.cell + .cell {
+  box-shadow: -1px 0 0 -0px var(--line);
+}
+.cell-icon {
+  position: relative;
+}
+.cell-icon[data-state='running'] .agent-icon {
+  animation: work 1.6s ease-in-out infinite;
+}
+.cell-icon[data-state='waiting']::after {
+  content: '';
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warn);
+  border: 1.5px solid var(--surface);
+}
+.cell-text {
+  display: grid;
+  min-width: 42px;
+}
+.cell b {
+  font-size: 15px;
+  line-height: 17px;
+  font-weight: 640;
+  font-stretch: 88%;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.cell small {
+  font-size: 10.5px;
+  line-height: 14px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.cell[data-tone='low'] small {
+  color: var(--warn);
+  font-weight: 600;
+}
+.cell[data-tone='dry'] b,
+.cell[data-tone='dry'] small {
+  color: var(--bad);
+}
+
+.tube {
+  position: relative;
+  display: block;
+  width: 5px;
+  height: 28px;
+  border-radius: 3px;
+  background: light-dark(#e2e2df, #38383d);
+  overflow: hidden;
+}
+.tube i {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: var(--level);
+  min-height: 2px;
+  border-radius: 3px;
+  transition: height 0.5s var(--ease);
+}
+
+.bar-tab {
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 5px;
+  border-radius: 8px;
+}
+.bar-tab .tube {
+  width: 6px;
+  height: 32px;
+}
+[data-side='left'] .bar-tab {
+  border-radius: 0 8px 8px 0;
+  border-left: 0;
+}
+[data-side='right'] .bar-tab {
+  border-radius: 8px 0 0 8px;
+  border-right: 0;
+}
+[data-side='top'] .bar-tab {
+  flex-direction: row;
+  padding: 4px 9px 5px;
+  border-radius: 0 0 8px 8px;
+  border-top: 0;
+}
+[data-side='top'] .bar-tab .tube {
+  width: 34px;
+  height: 6px;
+}
+[data-side='top'] .bar-tab .tube i {
+  inset: 0 auto 0 0;
+  height: auto;
+  width: var(--level);
+  min-width: 2px;
+}
+.tab-badge {
+  position: absolute;
+  inset: 2px 2px auto auto;
+  width: 9px;
+  height: 9px;
+  overflow: hidden;
+  text-indent: 20px;
+  border-radius: 50%;
+  background: var(--warn);
+  border: 1.5px solid var(--surface);
+}
+
+.popup {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  /* As wide as the bar, but never too narrow to read. */
+  width: 0;
+  min-width: max(100%, 300px);
+  padding: 12px 12px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 13px;
+  animation: arrive 0.22s var(--ease);
+}
+.popup[data-severity='act'] {
+  border-color: var(--warn);
+}
+.popup .agent-icon {
+  margin-top: 1px;
+}
+.popup strong {
+  display: block;
+  font-weight: 620;
+  line-height: 1.35;
+}
+.popup p {
+  margin-top: 2px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  text-wrap: pretty;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.popup-actions {
+  grid-column: 2;
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+@keyframes work {
+  50% {
+    opacity: 0.35;
+  }
+}

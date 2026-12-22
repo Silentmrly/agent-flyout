@@ -1,235 +1,180 @@
 #!/usr/bin/env node
+// MCP server (stdio) that gives Claude, Codex and Antigravity access to Agent Flyout. No dependencies.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const HUB_FILE = process.env.AGENT_FLYOUT_HUB_FILE || path.join(os.homedir(), '.agent-flyout', 'hub.json');
+const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const AGENTS = ['claude', 'codex', 'antigravity'];
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-function readHubInfo() {
-  try {
-    return JSON.parse(fs.readFileSync(HUB_FILE, 'utf8'));
-  } catch {
-    return null;
-  }
-}
+/** Who is calling. Taken from the handshake, so a model can't get its own name wrong. */
+let self = null;
 
-async function callHub(method, endpoint, body) {
-  const hub = readHubInfo();
-  if (!hub?.port || !hub?.token) {
-    throw new Error('Agent Flyout Hub is not running (~/.agent-flyout/hub.json not found).');
-  }
-  const res = await fetch(`http://127.0.0.1:${hub.port}${endpoint}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${hub.token}`
-    },
-    body: body ? JSON.stringify(body) : undefined
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Hub HTTP ${res.status}: ${text}`);
-  }
-  return JSON.parse(text);
-}
-
-const TOOLS = [
-  {
-    name: 'quota_read_summary',
-    description:
-      'Read live remaining quota percentages, bottleneck status, and active activity states across Claude, Codex, and Antigravity.',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
-  },
-  {
-    name: 'board_read_messages',
-    description:
-      'Read recent cross-agent messages from the Agent Flyout shared blackboard for the current workspace channel or #global.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        channel: { type: 'string', description: 'Optional channel id or workspace path (defaults to current cwd or #global).' },
-        limit: { type: 'number', description: 'Maximum messages to return (default 20).' }
-      }
-    }
-  },
-  {
-    name: 'board_post_message',
-    description:
-      'Post a message or findings onto the Agent Flyout shared blackboard, optionally addressing another agent and requesting a reply.',
-    inputSchema: {
-      type: 'object',
-      required: ['sender', 'content'],
-      properties: {
-        sender: { type: 'string', enum: ['claude', 'codex', 'antigravity'], description: 'Your agent identity.' },
-        channel: { type: 'string', description: 'Workspace path or #global.' },
-        targetAgent: { type: 'string', enum: ['claude', 'codex', 'antigravity', 'all'], description: 'Target agent to mention.' },
-        content: { type: 'string', description: 'Message content (secrets are automatically redacted).' },
-        requestReply: {
-          type: 'boolean',
-          description: 'Set true only when explicitly requesting an automated reply (subject to 2-turn circuit breaker).'
-        },
-        chainId: { type: 'string', description: 'Optional chainId from an incoming message to preserve turn counting.' }
-      }
-    }
-  },
-  {
-    name: 'board_share_context',
-    description: 'Share a structured summary, error snippet, or review proposal with other agents on the workspace channel.',
-    inputSchema: {
-      type: 'object',
-      required: ['sender', 'title', 'body'],
-      properties: {
-        sender: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
-        channel: { type: 'string' },
-        title: { type: 'string' },
-        body: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'board_acquire_write_lock',
-    description: 'Acquire exclusive write permission lock for a workspace directory before editing files during cross-agent collaboration.',
-    inputSchema: {
-      type: 'object',
-      required: ['agent', 'workspacePath'],
-      properties: {
-        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
-        workspacePath: { type: 'string' }
-      }
-    }
-  },
-  {
-    name: 'board_release_write_lock',
-    description: 'Release a previously acquired workspace write lock after finishing edits.',
-    inputSchema: {
-      type: 'object',
-      required: ['agent', 'workspacePath'],
-      properties: {
-        agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
-        workspacePath: { type: 'string' }
-      }
-    }
-  }
-];
-
-function sendRpc(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
-}
-
-async function handleRequest(msg) {
-  const { id, method, params } = msg;
-  if (method === 'initialize') {
-    const requested = params?.protocolVersion;
-    const protocolVersion = requested === '2025-03-26' ? '2025-03-26' : '2024-11-05';
-    return sendRpc({
-      jsonrpc: '2.0',
-      id,
-      result: {
-        protocolVersion,
-        capabilities: { tools: {}, resources: {}, prompts: {} },
-        serverInfo: { name: 'agent-flyout', version: '0.1.0' }
-      }
-    });
-  }
-  if (method === 'notifications/initialized' || id === undefined) {
-    return;
-  }
-  if (method === 'ping') {
-    return sendRpc({ jsonrpc: '2.0', id, result: {} });
-  }
-  if (method === 'resources/list') {
-    return sendRpc({ jsonrpc: '2.0', id, result: { resources: [] } });
-  }
-  if (method === 'prompts/list') {
-    return sendRpc({ jsonrpc: '2.0', id, result: { prompts: [] } });
-  }
-  if (method === 'tools/list') {
-    return sendRpc({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
-  }
-  if (method === 'tools/call') {
-    const name = params?.name;
-    const args = params?.arguments || {};
-    const defaultChannel = args.channel || process.cwd() || '#global';
+function readHub() {
+  const files = [
+    process.env.AGENT_FLYOUT_HUB_FILE,
+    path.join(HERE, '..', 'hub.json'),
+    path.join(os.homedir(), '.agent-flyout', 'hub.json')
+  ];
+  for (const file of files.filter(Boolean)) {
     try {
-      let data;
-      if (name === 'quota_read_summary') {
-        data = await callHub('GET', '/api/quota/summary');
-      } else if (name === 'board_read_messages') {
-        const q = new URLSearchParams({ channel: String(defaultChannel), limit: String(args.limit || 20) });
-        data = await callHub('GET', `/api/board/messages?${q.toString()}`);
-      } else if (name === 'board_post_message') {
-        data = await callHub('POST', '/api/board/messages', {
-          channel: defaultChannel,
-          sender: args.sender,
-          targetAgent: args.targetAgent || null,
-          kind: 'chat',
-          content: args.content,
-          requestReply: Boolean(args.requestReply),
-          allowWrite: false,
-          chainId: args.chainId
-        });
-      } else if (name === 'board_share_context') {
-        data = await callHub('POST', '/api/board/messages', {
-          channel: defaultChannel,
-          sender: args.sender,
-          targetAgent: 'all',
-          kind: 'handoff_consult',
-          content: `**${args.title}**\n\n${args.body}`,
-          requestReply: false,
-          allowWrite: false
-        });
-      } else if (name === 'board_acquire_write_lock') {
-        data = await callHub('POST', '/api/board/lock', {
-          agent: args.agent,
-          workspacePath: args.workspacePath || process.cwd()
-        });
-      } else if (name === 'board_release_write_lock') {
-        data = await callHub('POST', '/api/board/unlock', {
-          agent: args.agent,
-          workspacePath: args.workspacePath || process.cwd()
-        });
-      } else {
-        throw new Error(`Unknown tool: ${name}`);
-      }
-
-      return sendRpc({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]
-        }
-      });
-    } catch (err) {
-      return sendRpc({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          isError: true,
-          content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }]
-        }
-      });
+      const hub = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (hub?.port && hub?.token) return hub;
+    } catch {
+      // try the next place
     }
   }
-
-  sendRpc({
-    jsonrpc: '2.0',
-    id,
-    error: { code: -32601, message: `Method not found: ${method}` }
-  });
+  throw new Error('Agent Flyout is not running. Ask the user to start it.');
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', line => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
+async function hub(method, endpoint, body) {
+  const { port, token } = readHub();
+  const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? `Agent Flyout answered ${res.status}`);
+  return data;
+}
+
+const channel = { type: 'string', description: 'Project folder, or #global. Defaults to the current project.' };
+const agent = { type: 'string', enum: AGENTS, description: 'Your own identity. Detected automatically; rarely needed.' };
+const here = args => args.channel || process.cwd();
+const me = args => {
+  const id = self ?? args.sender ?? args.agent;
+  if (!AGENTS.includes(id)) throw new Error('Pass "sender": claude, codex or antigravity.');
+  return id;
+};
+
+const TOOLS = {
+  quota_read_summary: {
+    description:
+      'How much quota Claude, Codex and Antigravity have left, how long each will last at the current pace, when it refills, and what every agent is doing.',
+    properties: {},
+    run: () => hub('GET', '/api/quota/summary')
+  },
+  agent_recommend: {
+    description:
+      'Which agent should take the next piece of work, ranked with reasons. Use before handing work over, or when your own quota is running low.',
+    properties: { includeSelf: { type: 'boolean', description: 'Also consider yourself (default true).' } },
+    run: args => hub('GET', `/api/recommend${args.includeSelf === false && self ? `?exclude=${self}` : ''}`)
+  },
+  board_read_messages: {
+    description: 'Recent messages on the shared board for the current project, from the user and the other agents.',
+    properties: {
+      channel,
+      chainId: { type: 'string', description: 'Only this thread, complete.' },
+      limit: { type: 'number', description: 'Maximum number of messages (default 20).' }
+    },
+    run: args => {
+      const q = new URLSearchParams({ channel: here(args), limit: String(args.limit || 20) });
+      if (args.chainId) q.set('thread', args.chainId);
+      return hub('GET', `/api/board/messages?${q}`);
+    }
+  },
+  board_post_message: {
+    description:
+      'Post to the shared board. With targetAgent and requestReply the other agent is started in read-only mode and its answer appears in the same thread. After 2 automatic rounds the user has to approve more.',
+    required: ['content'],
+    properties: {
+      content: { type: 'string', description: 'Markdown. Secrets are removed automatically.' },
+      targetAgent: { type: 'string', enum: [...AGENTS, 'all'], description: 'Who it is for.' },
+      requestReply: { type: 'boolean', description: 'Start the target agent now and get an answer.' },
+      chainId: { type: 'string', description: 'Reply inside this thread.' },
+      channel,
+      sender: agent
+    },
+    run: args =>
+      hub('POST', '/api/board/messages', {
+        channel: here(args),
+        sender: me(args),
+        targetAgent: args.targetAgent || null,
+        content: args.content,
+        requestReply: Boolean(args.requestReply),
+        chainId: args.chainId
+      })
+  },
+  board_share_context: {
+    description: 'Leave a titled note (a decision, findings, a handover) for the other agents. Nobody is started.',
+    required: ['title', 'body'],
+    properties: { title: { type: 'string' }, body: { type: 'string' }, channel, sender: agent },
+    run: args =>
+      hub('POST', '/api/board/messages', {
+        channel: here(args),
+        sender: me(args),
+        targetAgent: 'all',
+        kind: 'context',
+        content: `**${args.title}**\n\n${args.body}`
+      })
+  },
+  board_acquire_write_lock: {
+    description: 'Reserve a project folder before editing while other agents may be working in it. Expires after 10 minutes.',
+    properties: { workspacePath: { type: 'string', description: 'Defaults to the current project.' }, agent },
+    run: args => hub('POST', '/api/board/lock', { agent: me(args), workspacePath: args.workspacePath || process.cwd() })
+  },
+  board_release_write_lock: {
+    description: 'Release the folder after editing.',
+    properties: { workspacePath: { type: 'string', description: 'Defaults to the current project.' }, agent },
+    run: args => hub('POST', '/api/board/unlock', { agent: me(args), workspacePath: args.workspacePath || process.cwd() })
+  }
+};
+
+const send = msg => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+const content = (value, isError) => ({
+  content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }],
+  ...(isError ? { isError } : {})
+});
+
+async function handle({ id, method, params = {} }) {
+  if (id === undefined || id === null) return; // notifications need no answer
+  switch (method) {
+    case 'initialize': {
+      const client = String(params.clientInfo?.name ?? '').toLowerCase();
+      self = AGENTS.find(a => client.includes(a)) ?? (client.includes('gemini') ? 'antigravity' : null);
+      const protocolVersion = PROTOCOLS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0];
+      return send({
+        id,
+        result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'agent-flyout', version: '1.0.0' } }
+      });
+    }
+    case 'ping':
+      return send({ id, result: {} });
+    case 'tools/list':
+      return send({
+        id,
+        result: {
+          tools: Object.entries(TOOLS).map(([name, t]) => ({
+            name,
+            description: t.description,
+            inputSchema: { type: 'object', properties: t.properties, ...(t.required ? { required: t.required } : {}) }
+          }))
+        }
+      });
+    case 'tools/call': {
+      const tool = Object.hasOwn(TOOLS, params.name) ? TOOLS[params.name] : null;
+      if (!tool) return send({ id, error: { code: -32602, message: `Unknown tool: ${params.name}` } });
+      try {
+        return send({ id, result: content(await tool.run(params.arguments ?? {})) });
+      } catch (err) {
+        return send({ id, result: content(err instanceof Error ? err.message : String(err), true) });
+      }
+    }
+    default:
+      return send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
+  }
+}
+
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+  if (!line.trim()) return;
   try {
-    const parsed = JSON.parse(trimmed);
-    void handleRequest(parsed);
+    void handle(JSON.parse(line));
   } catch {
-    // ignore malformed input
+    send({ id: null, error: { code: -32700, message: 'Parse error' } });
   }
 });

@@ -1,0 +1,127 @@
+@import '@fontsource-variable/archivo/wdth.css';
+
+/* The interface itself has no colour. Hue only ever means "this agent" or "something is wrong". */
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #141415);
+  --sunk: light-dark(#f5f5f3, #1b1b1d);
+  --raised: light-dark(#ffffff, #222225);
+  --line: light-dark(#e4e4e1, #2d2d31);
+  --line-strong: light-dark(#c9c9c5, #45454a);
+  --ink: light-dark(#141415, #f3f3f0);
+  --ink-2: light-dark(#55554f, #b0b0ab);
+  --ink-3: light-dark(#74746e, #8c8c87);
+  --hover: light-dark(rgb(0 0 0 / 0.05), rgb(255 255 255 / 0.07));
+  --warn: light-dark(#9a5b00, #f0b34a);
+  --warn-fill: light-dark(#fff3dc, #33270f);
+  --bad: light-dark(#c02626, #ff7a70);
+  --bad-fill: light-dark(#fdeceb, #381a19);
+  --add: light-dark(#e5f6ea, #14301f);
+  --font: 'Archivo Variable', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', 'Noto Sans CJK SC', system-ui, sans-serif;
+  --mono: 'Cascadia Mono', Consolas, 'SF Mono', 'DejaVu Sans Mono', 'Microsoft YaHei UI', 'Noto Sans SC', monospace;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  font: 400 13px/1.5 var(--font);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: default;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.agent-icon {
+  display: block;
+  flex: none;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  font-weight: 560;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+}
+.btn:disabled {
+  opacity: 0.42;
+}
+.btn-primary {
+  background: var(--ink);
+  color: var(--surface);
+}
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.86;
+}
+.btn-plain {
+  border-color: var(--line-strong);
+}
+.btn-plain:hover:not(:disabled),
+.btn-ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+.btn-ghost {
+  color: var(--ink-2);
+}
+.btn-danger {
+  color: var(--bad);
+  border-color: var(--line-strong);
+}
+.btn-danger:hover:not(:disabled) {
+  background: var(--bad-fill);
+}
+.btn-small {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

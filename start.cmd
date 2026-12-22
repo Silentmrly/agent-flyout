@@ -4,7 +4,7 @@ if not exist "dist\main\main\index.js" (
   call pnpm run build
   if errorlevel 1 exit /b 1
 )
-if not exist "dist\renderer\index.html" (
+if not exist "dist\renderer\deck.html" (
   call pnpm run build
   if errorlevel 1 exit /b 1
 )

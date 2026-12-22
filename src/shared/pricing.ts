@@ -1,109 +1,86 @@
-export interface ModelRatePerMillion {
-  inputUsd: number;
-  cachedInputUsd: number;
-  outputUsd: number;
+/**
+ * Rough API-equivalent cost of local token usage, in USD per million tokens.
+ * These are list prices for orientation, not a bill: subscriptions are not charged per token.
+ * Users can override or extend the table with ~/.agent-flyout/pricing.json.
+ */
+export interface ModelRate {
+  input: number;
+  cached: number;
+  output: number;
 }
 
-const DEFAULT_RATES: Record<string, ModelRatePerMillion> = {
-  // Claude models
-  'claude-opus-4': { inputUsd: 15, cachedInputUsd: 1.5, outputUsd: 75 },
-  'claude-sonnet-4': { inputUsd: 3, cachedInputUsd: 0.3, outputUsd: 15 },
-  'claude-haiku-4': { inputUsd: 0.8, cachedInputUsd: 0.08, outputUsd: 4 },
-  'claude-3-5-sonnet': { inputUsd: 3, cachedInputUsd: 0.3, outputUsd: 15 },
-  // OpenAI / Codex models
-  'gpt-5': { inputUsd: 2.5, cachedInputUsd: 0.25, outputUsd: 10 },
-  'gpt-6': { inputUsd: 2.5, cachedInputUsd: 0.25, outputUsd: 10 },
-  'o3': { inputUsd: 2, cachedInputUsd: 0.5, outputUsd: 8 },
-  'o4-mini': { inputUsd: 1.1, cachedInputUsd: 0.275, outputUsd: 4.4 },
-  'codex': { inputUsd: 2, cachedInputUsd: 0.2, outputUsd: 8 },
-  // Gemini / Antigravity models
-  'gemini-2.5-pro': { inputUsd: 1.25, cachedInputUsd: 0.3125, outputUsd: 10 },
-  'gemini-2.5-flash': { inputUsd: 0.15, cachedInputUsd: 0.0375, outputUsd: 0.6 },
-  'gemini-4': { inputUsd: 1.25, cachedInputUsd: 0.125, outputUsd: 10 },
-  // DeepSeek
-  'deepseek': { inputUsd: 0.27, cachedInputUsd: 0.07, outputUsd: 1.1 }
+/** First match wins, so put the specific before the general. */
+const RATES: Array<[pattern: RegExp, rate: ModelRate]> = [
+  [/fable-5-2/, { input: 8, cached: 0.2, output: 40 }],
+  [/fable/, { input: 10, cached: 0.25, output: 50 }],
+  [/opus-5-[5-9]/, { input: 4, cached: 0.2, output: 20 }],
+  [/opus-(4-[5-9]|5)/, { input: 5, cached: 0.5, output: 25 }],
+  [/opus/, { input: 15, cached: 1.5, output: 75 }],
+  [/sonnet-5-[5-9]/, { input: 2, cached: 0.1, output: 10 }],
+  [/haiku-5/, { input: 0.1, cached: 0.01, output: 0.5 }],
+  [/haiku-4/, { input: 1, cached: 0.1, output: 5 }],
+  [/haiku/, { input: 0.8, cached: 0.08, output: 4 }],
+  [/sonnet|claude/, { input: 3, cached: 0.3, output: 15 }],
+
+  [/gpt-6.*astra/, { input: 10, cached: 1, output: 50 }],
+  [/gpt-6.*luna/, { input: 0.1, cached: 0.01, output: 0.5 }],
+  [/gpt-6/, { input: 2, cached: 0.2, output: 10 }],
+  [/gpt-5\.6.*terra/, { input: 2, cached: 0.2, output: 12 }],
+  [/gpt-5\.6.*luna/, { input: 0.2, cached: 0.02, output: 1.2 }],
+  [/gpt-5\.[56]/, { input: 5, cached: 0.5, output: 30 }],
+  [/gpt-5\.4.*mini/, { input: 0.75, cached: 0.075, output: 4.5 }],
+  [/gpt-5\.4/, { input: 2.5, cached: 0.25, output: 15 }],
+  [/gpt-5\.[123]/, { input: 1.75, cached: 0.175, output: 14 }],
+  [/gpt-5.*mini/, { input: 0.25, cached: 0.025, output: 2 }],
+  [/gpt-|codex/, { input: 1.25, cached: 0.125, output: 10 }],
+  [/o4-mini/, { input: 1.1, cached: 0.275, output: 4.4 }],
+  [/\bo3/, { input: 2, cached: 0.5, output: 8 }],
+
+  [/gemini.*flash/, { input: 0.3, cached: 0.03, output: 2.5 }],
+  [/gemini|carbon|argon/, { input: 2, cached: 0.2, output: 12 }],
+  [/deepseek/, { input: 0.28, cached: 0.028, output: 0.42 }]
+];
+
+const FALLBACK: Record<string, string> = {
+  claude: 'claude-sonnet',
+  codex: 'codex',
+  antigravity: 'gemini',
+  dsh: 'deepseek'
 };
 
-export function resolveModelRate(modelName?: string | null, fallbackAgent?: string): ModelRatePerMillion {
-  const m = String(modelName || '').toLowerCase();
-  if (m.includes('opus')) return DEFAULT_RATES['claude-opus-4'];
-  if (m.includes('haiku')) return DEFAULT_RATES['claude-haiku-4'];
-  if (m.includes('sonnet') || m.includes('claude')) return DEFAULT_RATES['claude-sonnet-4'];
-  if (m.includes('o4-mini')) return DEFAULT_RATES['o4-mini'];
-  if (m.includes('o3')) return DEFAULT_RATES['o3'];
-  if (m.includes('gpt-') || m.includes('codex')) return DEFAULT_RATES['gpt-5'];
-  if (m.includes('flash')) return DEFAULT_RATES['gemini-2.5-flash'];
-  if (m.includes('gemini') || m.includes('carbon') || m.includes('argon')) return DEFAULT_RATES['gemini-4'];
-  if (m.includes('deepseek')) return DEFAULT_RATES['deepseek'];
+let overrides: Array<[string, ModelRate]> = [];
 
-  switch (fallbackAgent) {
-    case 'claude':
-      return DEFAULT_RATES['claude-sonnet-4'];
-    case 'codex':
-      return DEFAULT_RATES['codex'];
-    case 'antigravity':
-      return DEFAULT_RATES['gemini-4'];
-    case 'dsh':
-      return DEFAULT_RATES['deepseek'];
-    default:
-      return DEFAULT_RATES['gpt-5'];
+/** `{ "model-substring": { input, cached, output } }`; invalid rows are ignored. */
+export function setPricingOverrides(raw: unknown): number {
+  overrides = [];
+  if (raw && typeof raw === 'object') {
+    for (const [k, v] of Object.entries(raw as Record<string, Partial<ModelRate>>)) {
+      const rate = { input: Number(v?.input), cached: Number(v?.cached ?? Number(v?.input) / 10), output: Number(v?.output) };
+      if (k && Object.values(rate).every(n => Number.isFinite(n) && n >= 0)) overrides.push([k.toLowerCase(), rate]);
+    }
   }
+  return overrides.length;
 }
 
-/**
- * Compute USD cost where cached input tokens are billed at the discounted cache-read rate (typically 0.1x).
- */
-export function estimateTokenCostUsd(
-  usage: {
-    inputTokens: number;
-    cachedInputTokens?: number;
-    cacheCreationTokens?: number;
-    outputTokens: number;
-  },
-  modelName?: string | null,
-  fallbackAgent?: string
-): number {
-  const rate = resolveModelRate(modelName, fallbackAgent);
-  const input = Math.max(0, usage.inputTokens || 0);
-  const cached = Math.max(0, usage.cachedInputTokens || 0);
-  const cacheCreate = Math.max(0, usage.cacheCreationTokens || 0);
-  const output = Math.max(0, usage.outputTokens || 0);
-
-  const cost =
-    (input * rate.inputUsd +
-      cached * rate.cachedInputUsd +
-      cacheCreate * (rate.inputUsd * 1.25) +
-      output * rate.outputUsd) /
-    1_000_000;
-
-  return Math.round(cost * 10000) / 10000;
+export function resolveRate(model: string | null | undefined, agent?: string): ModelRate {
+  const name = String(model || '').toLowerCase();
+  const custom = overrides.find(([k]) => name.includes(k));
+  if (custom) return custom[1];
+  const hit = RATES.find(([re]) => name && re.test(name));
+  if (hit) return hit[1];
+  const fallback = FALLBACK[agent ?? ''] ?? 'codex';
+  return RATES.find(([re]) => re.test(fallback))![1];
 }
 
-export function formatLocalDateKey(ms: number): string {
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+export interface UsageAmounts {
+  /** Uncached input. */
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
 }
 
-export function getLastNDaysKeys(days: number, nowMs = Date.now()): string[] {
-  const keys: string[] = [];
-  const base = new Date(nowMs);
-  base.setHours(12, 0, 0, 0);
-  for (let i = days - 1; i >= 0; i--) {
-    const dt = new Date(base.getTime() - i * 86400_000);
-    keys.push(formatLocalDateKey(dt.getTime()));
-  }
-  return keys;
-}
-
-export function computeBottleneckPercent(windows: Array<{ remainingPercent: number; source?: string }>): number | null {
-  const valid = windows.filter(w => w && w.source !== 'unavailable' && Number.isFinite(w.remainingPercent));
-  if (valid.length === 0) return null;
-  let min = valid[0].remainingPercent;
-  for (const w of valid) {
-    if (w.remainingPercent < min) min = w.remainingPercent;
-  }
-  return Math.max(0, Math.min(100, Math.round(min * 10) / 10));
+export function costUsd(u: UsageAmounts, model: string | null | undefined, agent?: string): number {
+  const r = resolveRate(model, agent);
+  return (u.input * r.input + u.cacheRead * r.cached + u.cacheWrite * r.input * 1.25 + u.output * r.output) / 1e6;
 }

@@ -3,279 +3,168 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import { execFile } from 'node:child_process';
-import type { ProxyHealthState } from '../../shared/types';
+import type { NetEndpoint, NetHealth } from '../../shared/domain';
 
-export interface WindowsProxyConfig {
-  enabled: boolean;
-  server: string | null;
-  host: string | null;
-  port: number | null;
+export interface ProxyTarget {
+  host: string;
+  port: number;
 }
 
-export async function readWindowsSystemProxy(): Promise<WindowsProxyConfig> {
-  if (process.platform !== 'win32') {
-    const envProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
-    if (envProxy) {
-      try {
-        const u = new URL(envProxy);
-        return {
-          enabled: true,
-          server: `${u.hostname}:${u.port || 80}`,
-          host: u.hostname,
-          port: Number(u.port || 80)
-        };
-      } catch {
-        // ignore
-      }
-    }
-    return { enabled: false, server: null, host: null, port: null };
-  }
-
-  return new Promise(resolve => {
-    execFile(
-      'reg',
-      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-      { windowsHide: true, timeout: 2500 },
-      (err, stdout) => {
-        if (err || !stdout) {
-          return resolve({ enabled: false, server: null, host: null, port: null });
-        }
-        const enableMatch = stdout.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/);
-        const serverMatch = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/);
-        const enabled = enableMatch ? parseInt(enableMatch[1], 16) === 1 : false;
-        const rawServer = serverMatch ? serverMatch[1].trim() : '';
-        if (!enabled || !rawServer) {
-          return resolve({ enabled: false, server: rawServer || null, host: null, port: null });
-        }
-
-        // Handle both "127.0.0.1:7897" and "http=127.0.0.1:7897;https=127.0.0.1:7897"
-        let chosen = rawServer;
-        if (rawServer.includes('=')) {
-          const httpsPart = rawServer
-            .split(';')
-            .map(s => s.trim())
-            .find(s => s.toLowerCase().startsWith('https='));
-          const httpPart = rawServer
-            .split(';')
-            .map(s => s.trim())
-            .find(s => s.toLowerCase().startsWith('http='));
-          chosen = (httpsPart || httpPart || rawServer.split(';')[0]).replace(/^[a-z]+=/i, '');
-        }
-        chosen = chosen.replace(/^https?:\/\//i, '');
-        const [host, portStr] = chosen.split(':');
-        const port = Number(portStr || 80);
-        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
-          return resolve({ enabled: false, server: rawServer, host: null, port: null });
-        }
-        resolve({ enabled: true, server: `${host}:${port}`, host, port });
-      }
-    );
-  });
+function parseHostPort(raw: string): ProxyTarget | null {
+  const [host, port = '80'] = raw.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').split(':');
+  const n = Number(port);
+  return host && Number.isInteger(n) && n > 0 && n < 65536 ? { host, port: n } : null;
 }
 
-function openConnectTunnel(
-  proxyHost: string,
-  proxyPort: number,
-  targetHost: string,
-  targetPort: number,
-  timeoutMs: number
-): Promise<net.Socket> {
+/** Reads `127.0.0.1:7897` as well as `http=…;https=…` from the Windows registry dump. */
+export function parseRegistryProxy(stdout: string): ProxyTarget | null {
+  if (!/ProxyEnable\s+REG_DWORD\s+0x0*1\b/i.test(stdout)) return null;
+  const raw = stdout.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/)?.[1].trim();
+  if (!raw) return null;
+  if (!raw.includes('=')) return parseHostPort(raw);
+  const parts = new Map(raw.split(';').map(p => p.trim().split('=') as [string, string]));
+  return parseHostPort(parts.get('https') ?? parts.get('http') ?? '');
+}
+
+let cached: { atMs: number; value: ProxyTarget | null } | null = null;
+
+export async function systemProxy(maxAgeMs = 30_000): Promise<ProxyTarget | null> {
+  if (cached && Date.now() - cached.atMs < maxAgeMs) return cached.value;
+  const value =
+    process.platform === 'win32'
+      ? await new Promise<ProxyTarget | null>(resolve =>
+          execFile(
+            'reg',
+            ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+            { windowsHide: true, timeout: 2500 },
+            (err, stdout) => resolve(err ? null : parseRegistryProxy(stdout))
+          )
+        )
+      : parseHostPort(process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '');
+  cached = { atMs: Date.now(), value };
+  return value;
+}
+
+/** Opens a TCP socket to the target, through the proxy when there is one. */
+function connect(target: ProxyTarget, proxy: ProxyTarget | null, timeoutMs: number): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(proxyPort, proxyHost);
-    let settled = false;
-    let buf = '';
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-        reject(new Error(`Proxy CONNECT timeout to ${targetHost}:${targetPort}`));
-      }
-    }, timeoutMs);
-
-    socket.on('connect', () => {
-      socket.write(
-        `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\nConnection: keep-alive\r\n\r\n`
-      );
-    });
-
-    socket.on('data', chunk => {
-      if (settled) return;
-      buf += chunk.toString('utf8');
-      const idx = buf.indexOf('\r\n\r\n');
-      if (idx === -1) return;
-      const firstLine = buf.slice(0, idx).split('\r\n')[0] || '';
+    const via = proxy ?? target;
+    const socket = net.connect(via.port, via.host);
+    const fail = (err: Error) => {
       clearTimeout(timer);
-      settled = true;
-      if (/^HTTP\/\d\.\d\s+200\b/.test(firstLine)) {
-        resolve(socket);
-      } else {
-        socket.destroy();
-        reject(new Error(`Proxy CONNECT failed: ${firstLine}`));
-      }
-    });
-
-    socket.on('error', err => {
+      socket.destroy();
+      reject(err);
+    };
+    const timer = setTimeout(() => fail(new Error('连接超时')), timeoutMs);
+    const done = () => {
       clearTimeout(timer);
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
+      socket.removeListener('error', fail);
+      resolve(socket);
+    };
+    socket.once('error', fail);
+    socket.once('connect', () => {
+      if (!proxy) return done();
+      const at = `${target.host}:${target.port}`;
+      socket.write(`CONNECT ${at} HTTP/1.1\r\nHost: ${at}\r\n\r\n`);
+      let head = '';
+      const onData = (chunk: Buffer) => {
+        head += chunk.toString('latin1');
+        const end = head.indexOf('\r\n\r\n');
+        if (end === -1) return;
+        socket.removeListener('data', onData);
+        const status = head.slice(0, head.indexOf('\r\n'));
+        if (!/^HTTP\/\d\.\d\s+200\b/.test(status)) return fail(new Error(`代理拒绝连接：${status}`));
+        socket.pause();
+        done();
+      };
+      socket.on('data', onData);
     });
   });
 }
 
-export async function proxiedHttpsRequest(
+export async function httpsRequest(
   rawUrl: string,
   options: {
     method?: string;
     headers?: Record<string, string>;
     body?: string;
     timeoutMs?: number;
-    rejectUnauthorized?: boolean;
+    /** Honoured for loopback addresses only. */
+    allowSelfSigned?: boolean;
   } = {}
-): Promise<{ statusCode: number; body: string }> {
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   const url = new URL(rawUrl);
   const timeoutMs = options.timeoutMs ?? 8000;
-  const isLoopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
-  const proxy = isLoopback ? { enabled: false, host: null, port: null, server: null } : await readWindowsSystemProxy();
-
-  let tunnelSocket: net.Socket | undefined;
-  if (proxy.enabled && proxy.host && proxy.port && url.protocol === 'https:') {
-    tunnelSocket = await openConnectTunnel(
-      proxy.host,
-      proxy.port,
-      url.hostname,
-      Number(url.port || 443),
-      timeoutMs
-    );
-  }
+  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  const secure = url.protocol === 'https:';
+  const port = Number(url.port || (secure ? 443 : 80));
+  const proxy = loopback || !secure ? null : await systemProxy();
+  const tunnel = proxy ? await connect({ host: url.hostname, port }, proxy, timeoutMs) : undefined;
+  const rejectUnauthorized = !(options.allowSelfSigned && loopback);
 
   return new Promise((resolve, reject) => {
-    const mod = url.protocol === 'https:' ? https : http;
-    const reqOpts: https.RequestOptions = {
-      hostname: url.hostname,
-      port: url.port || (url.protocol === 'https:' ? 443 : 80),
-      path: `${url.pathname}${url.search}`,
-      method: options.method || 'GET',
-      headers: options.headers || {},
-      agent: false,
-      rejectUnauthorized: options.rejectUnauthorized ?? true
-    };
-    if (tunnelSocket) {
-      reqOpts.createConnection = () =>
-        tls.connect({
-          socket: tunnelSocket,
-          servername: url.hostname,
-          rejectUnauthorized: options.rejectUnauthorized ?? true
-        });
-    }
-
-    const req = mod.request(reqOpts, res => {
-      let data = '';
-      res.setEncoding('utf8');
-      res.on('data', chunk => {
-        data += chunk;
-      });
-      res.on('end', () => {
-        resolve({ statusCode: res.statusCode ?? 0, body: data });
-      });
-    });
-
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Request timeout (${timeoutMs}ms)`));
-    });
+    const req = (secure ? https : http).request(
+      {
+        hostname: url.hostname,
+        port,
+        path: url.pathname + url.search,
+        method: options.method ?? 'GET',
+        headers: options.headers ?? {},
+        agent: false,
+        ...(secure ? { rejectUnauthorized } : {}),
+        ...(tunnel
+          ? { createConnection: () => tls.connect({ socket: tunnel, servername: url.hostname, rejectUnauthorized }) }
+          : {})
+      },
+      res => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+        res.on('error', reject);
+      }
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('请求超时')));
     req.on('error', err => {
-      tunnelSocket?.destroy();
+      tunnel?.destroy();
       reject(err);
     });
-    if (options.body) req.write(options.body);
-    req.end();
+    req.end(options.body);
   });
 }
 
-async function measureTlsEndpoint(
-  host: string,
-  port: number,
-  proxy: WindowsProxyConfig,
-  timeoutMs = 3500
-): Promise<{ ok: boolean; latencyMs: number | null; error?: string }> {
-  const start = Date.now();
+async function measure(host: string, proxy: ProxyTarget | null): Promise<Pick<NetEndpoint, 'ok' | 'latencyMs' | 'error'>> {
+  const start = performance.now();
   try {
-    let baseSocket: net.Socket;
-    if (proxy.enabled && proxy.host && proxy.port) {
-      baseSocket = await openConnectTunnel(proxy.host, proxy.port, host, port, timeoutMs);
-    } else {
-      baseSocket = await new Promise<net.Socket>((resolve, reject) => {
-        const s = net.connect(port, host);
-        const t = setTimeout(() => {
-          s.destroy();
-          reject(new Error('TCP timeout'));
-        }, timeoutMs);
-        s.once('connect', () => {
-          clearTimeout(t);
-          resolve(s);
-        });
-        s.once('error', err => {
-          clearTimeout(t);
-          reject(err);
-        });
-      });
-    }
-
+    const socket = await connect({ host, port: 443 }, proxy, 4000);
     await new Promise<void>((resolve, reject) => {
-      const tlsSock = tls.connect({ socket: baseSocket, servername: host });
-      const t = setTimeout(() => {
-        tlsSock.destroy();
-        reject(new Error('TLS timeout'));
-      }, timeoutMs);
-      tlsSock.once('secureConnect', () => {
-        clearTimeout(t);
-        tlsSock.end();
+      const secure = tls.connect({ socket, servername: host });
+      const timer = setTimeout(() => secure.destroy(new Error('TLS 握手超时')), 4000);
+      secure.once('secureConnect', () => {
+        clearTimeout(timer);
+        secure.destroy();
         resolve();
       });
-      tlsSock.once('error', err => {
-        clearTimeout(t);
-        tlsSock.destroy();
+      secure.once('error', err => {
+        clearTimeout(timer);
         reject(err);
       });
     });
-
-    return { ok: true, latencyMs: Date.now() - start };
+    return { ok: true, latencyMs: Math.round(performance.now() - start) };
   } catch (err) {
-    return {
-      ok: false,
-      latencyMs: null,
-      error: err instanceof Error ? err.message : String(err)
-    };
+    return { ok: false, latencyMs: null, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
-export async function probeAllEndpoints(): Promise<ProxyHealthState> {
-  const proxy = await readWindowsSystemProxy();
-  const targets: Array<{ id: 'anthropic' | 'openai' | 'google'; label: string; host: string }> = [
-    { id: 'anthropic', label: 'Claude (Anthropic)', host: 'api.anthropic.com' },
-    { id: 'openai', label: 'Codex (OpenAI)', host: 'chatgpt.com' },
-    { id: 'google', label: 'Antigravity (Google)', host: 'generativelanguage.googleapis.com' }
-  ];
+export const NET_TARGETS = [
+  { id: 'anthropic', label: 'Claude', host: 'api.anthropic.com' },
+  { id: 'openai', label: 'Codex', host: 'chatgpt.com' },
+  { id: 'google', label: 'Antigravity', host: 'generativelanguage.googleapis.com' },
+  { id: 'deepseek', label: 'DeepSeek', host: 'api.deepseek.com' }
+];
 
-  const endpoints = await Promise.all(
-    targets.map(async t => {
-      const res = await measureTlsEndpoint(t.host, 443, proxy);
-      return {
-        id: t.id,
-        label: t.label,
-        host: t.host,
-        ok: res.ok,
-        latencyMs: res.latencyMs,
-        error: res.error
-      };
-    })
-  );
-
-  return {
-    proxyEnabled: proxy.enabled,
-    proxyServer: proxy.server,
-    checkedAtMs: Date.now(),
-    endpoints
-  };
+export async function probeNetwork(): Promise<NetHealth> {
+  const proxy = await systemProxy(0);
+  const endpoints = await Promise.all(NET_TARGETS.map(async t => ({ ...t, ...(await measure(t.host, proxy)) })));
+  return { proxy: proxy ? `${proxy.host}:${proxy.port}` : null, checkedAtMs: Date.now(), endpoints };
 }

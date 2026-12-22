@@ -33,6 +33,19 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replacer: string | ((...args: stri
     regex: /\bgh[pousr]_[A-Za-z0-9_]{30,}\b/g,
     replacer: '[REDACTED_GITHUB_TOKEN]'
   },
+  // AWS access key ids, Slack, npm, Hugging Face
+  { regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, replacer: '[REDACTED_AWS_KEY]' },
+  { regex: /\bxox[abeoprs]-[A-Za-z0-9-]{10,}/g, replacer: '[REDACTED_SLACK_TOKEN]' },
+  { regex: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, replacer: '[REDACTED_GITHUB_TOKEN]' },
+  { regex: /\bnpm_[A-Za-z0-9]{30,}\b/g, replacer: '[REDACTED_NPM_TOKEN]' },
+  { regex: /\bhf_[A-Za-z0-9]{30,}\b/g, replacer: '[REDACTED_HF_TOKEN]' },
+  // JSON web tokens
+  { regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replacer: '[REDACTED_JWT]' },
+  // user:password@ inside URLs
+  {
+    regex: /\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s@/]{3,})(@)/gi,
+    replacer: (_m: string, head: string, _pw: string, at: string) => `${head}[REDACTED]${at}`
+  },
   // Bearer / Basic auth headers
   {
     regex: /(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{16,})/gi,

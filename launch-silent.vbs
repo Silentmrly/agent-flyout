@@ -8,7 +8,8 @@ If Not fso.FileExists(electronExe) Then
   WScript.Quit 1
 End If
 
-' Cleanly terminate any previously running Agent Flyout instance so rebuilds take effect
+' Cleanly terminate any previously running Agent Flyout instance so rebuilds take effect.
+' The image filter matters: after a crash the recorded PID may belong to some other program by now.
 userProfile = shell.ExpandEnvironmentStrings("%USERPROFILE%")
 hubJson = fso.BuildPath(userProfile, ".agent-flyout\hub.json")
 If fso.FileExists(hubJson) Then
@@ -22,7 +23,7 @@ If fso.FileExists(hubJson) Then
   If matches.Count > 0 Then
     oldPid = matches(0).SubMatches(0)
     If IsNumeric(oldPid) Then
-      shell.Run "taskkill /PID " & oldPid & " /F", 0, True
+      shell.Run "taskkill /F /FI ""PID eq " & oldPid & """ /FI ""IMAGENAME eq electron.exe""", 0, True
       WScript.Sleep 350
     End If
   End If

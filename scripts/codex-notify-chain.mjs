@@ -1,69 +1,61 @@
 #!/usr/bin/env node
+// Codex allows one `notify` program. This one calls the user's original first, then tells Agent Flyout.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const BASE_DIR = process.env.AGENT_FLYOUT_BASE_DIR || path.join(os.homedir(), '.agent-flyout');
-const HUB_FILE = process.env.AGENT_FLYOUT_HUB_FILE || path.join(BASE_DIR, 'hub.json');
-const CHAINED_FILE = path.join(BASE_DIR, 'backups', 'codex-chained-notify.json');
+const beside = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const bases = [process.env.AGENT_FLYOUT_BASE_DIR, beside, path.join(os.homedir(), '.agent-flyout')].filter(Boolean);
 
-function forwardOriginalNotify(extraArgs) {
+function readJson(...files) {
+  for (const file of files.filter(Boolean)) {
+    try {
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      // try the next place
+    }
+  }
+  return null;
+}
+
+const args = process.argv.slice(2);
+
+const original = readJson(...bases.map(b => path.join(b, 'backups', 'codex-chained-notify.json')))?.notify;
+if (Array.isArray(original) && original[0]) {
   try {
-    if (!fs.existsSync(CHAINED_FILE)) return;
-    const saved = JSON.parse(fs.readFileSync(CHAINED_FILE, 'utf8'));
-    if (!Array.isArray(saved?.notify) || saved.notify.length === 0) return;
-    const [exe, ...baseArgs] = saved.notify;
-    if (!exe) return;
-    const child = spawn(exe, [...baseArgs, ...extraArgs], {
-      windowsHide: true,
-      detached: true,
-      stdio: 'ignore'
-    });
+    const child = spawn(original[0], [...original.slice(1), ...args], { windowsHide: true, detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
     child.unref();
   } catch {
-    // never crash Codex notify pipeline
+    // the original program is gone; nothing to forward to
   }
 }
 
-async function reportToHub(extraArgs) {
+const hub = readJson(process.env.AGENT_FLYOUT_HUB_FILE, ...bases.map(b => path.join(b, 'hub.json')));
+if (hub?.port && hub?.token) {
+  let payload = {};
   try {
-    if (!fs.existsSync(HUB_FILE)) return;
-    const hub = JSON.parse(fs.readFileSync(HUB_FILE, 'utf8'));
-    if (!hub?.port || !hub?.token) return;
-
-    let payload = {};
-    for (const arg of extraArgs) {
-      if (arg.trim().startsWith('{')) {
-        try {
-          payload = JSON.parse(arg);
-          break;
-        } catch {
-          // ignore
-        }
-      }
-    }
-
+    payload = JSON.parse(args.find(a => a.trim().startsWith('{')) ?? '{}');
+  } catch {
+    // unknown format
+  }
+  const last = payload['last-assistant-message'];
+  try {
     await fetch(`http://127.0.0.1:${hub.port}/api/hooks/event`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${hub.token}`
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${hub.token}` },
       body: JSON.stringify({
         agent: 'codex',
         event: 'completed',
         cwd: payload.cwd || process.cwd(),
-        sessionId: payload['thread-id'] || payload.thread_id || undefined,
-        detail: payload['last-assistant-message'] ? String(payload['last-assistant-message']).slice(0, 120) : 'turn-ended'
+        sessionId: payload['thread-id'] || payload.thread_id,
+        detail: last ? String(last).slice(0, 300) : undefined
       }),
       signal: AbortSignal.timeout(1500)
     });
   } catch {
-    // ignore
+    // Agent Flyout is not running
   }
 }
-
-const args = process.argv.slice(2);
-forwardOriginalNotify(args);
-void reportToHub(args);

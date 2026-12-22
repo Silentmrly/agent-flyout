@@ -1,127 +1,112 @@
 # Agent Flyout
 
-> Windows 10/11 桌面悬浮 AI 配额监控胶囊 & 跨端 MCP 协作工作台  
-> Lightweight Windows floating HUD for **Claude**, **Codex (OpenAI)**, **Antigravity**, and **DSH (DeepSeek)** — real-time dual-ring quota telemetry, cross-agent MCP blackboard, lossless config management, and developer productivity tools.
+同时用 Claude Code、Codex 和 Antigravity 的人，每天都在猜三件事：**还能跑多久、下个活给谁、谁在等我。** Agent Flyout 是一个 Windows 桌面悬浮条，把这三个答案放在你眼前。
 
-![Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square)
-![Electron](https://img.shields.io/badge/Electron-35-47848f?style=flat-square)
-![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square)
-![Zero Native Addons](https://img.shields.io/badge/Native%20C%2B%2B%20Addons-Zero-10a37f?style=flat-square)
-![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
+<p align="center"><img src="docs/screenshots/strip-popup.png" width="306" alt="悬浮条：Claude 还能跑 1 小时 35 分，Codex 够用，Antigravity 1 小时 21 分后恢复；下方提醒 Claude 在等你批准" /></p>
 
----
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/now-light.png" />
+  <img src="docs/screenshots/now-dark.png" alt="主面板「此刻」：建议把下一个活交给 Codex，并按当前速度推演每家额度未来 24 小时的走势" />
+</picture>
 
-## 界面预览 Preview
+## 它做什么
 
-<p align="center">
-  <img src="docs/screenshots/capsule.png" alt="Floating Capsule with Dual Quota Rings" />
-</p>
+**把额度换算成时间。** 百分比没法指导决定，「16:05 见底，比重置早 1 小时 19 分」可以。它记录每家额度的消耗速度，把接下来 6 小时、24 小时或 7 天照现在的速度推演出来：斜坡是在用，空档是停工，跳起来是重置。
 
-| 浅色主面板 (Light Flyout) | 深色主面板 (Dark Flyout) | 设置与开关面板 (Settings) |
-| :---: | :---: | :---: |
-| <img src="docs/screenshots/flyout-light.png" width="260" alt="Light Flyout" /> | <img src="docs/screenshots/flyout-dark.png" width="260" alt="Dark Flyout" /> | <img src="docs/screenshots/settings-light.png" width="260" alt="Settings Drawer" /> |
+**告诉你下一个活给谁。** 综合余量、消耗速度、重置时间和忙闲给出建议。快要重置却没用完的额度会优先，因为不用就浪费了。
 
----
+**有人等你时叫你。** Agent 停下来等批准，悬浮条会一直提示到你处理为止。一轮做完、额度将尽、任务失败，则只提示片刻，之后留在「提醒」里。
 
-## 核心特性 Features
+| 派任务，看过程，对照回复 | 钱花在哪 |
+| :---: | :---: |
+| ![任务](docs/screenshots/task.png) | ![账本](docs/screenshots/ledger.png) |
 
-### 1. 悬浮胶囊与双同心环监控
-- **双环配额视图**：外环展示 `5h` 短周期限额，内环展示 `7天/周` 限额；若某端仅存在单类窗口（如 Codex 仅周额度或 DSH 仅余额），自动回退为单环显示。
-- **四端品牌图标与余额直显**：内置 Claude / Codex / Antigravity / DeepSeek (DSH) 矢量图标，DSH 胶囊直接展示剩余人民币余额。
-- **平滑无边框桌面渲染**：采用 Electron `transparent: true` 配合 Win32 `WS_POPUP`（`0x94000000`）实现 8-bit 逐像素 Alpha 抗锯齿圆角；支持左键拖拽、**靠边自动贴边收起开关**、全屏应用/游戏自动隐身、以及 **鼠标穿透模式 (`Alt+Shift+X`)**。
+**任务。** 交给指定的 Agent、让它自动挑，或者三家一起会诊。可以附上未提交的 Diff。选「自动」时撞上限额会转给下一家。
 
-### 2. 四端无侵入配额采集
-- **Claude**：支持配置只读 OAuth Token 实时拉取 `5h / 7d` 官方利用率，或自动扫描 `~/.claude/projects/*.jsonl` 结合自定义预算阈值做本地加权测算。
-- **Codex (OpenAI)**：通过 `codex app-server --stdio` JSON-RPC 实时读取账户与速率窗口，异常或未运行 CLI 时平滑回退 `~/.codex/sessions` 本地记录。
-- **Antigravity**：自动发现 `~/.gemini/antigravity/daemon/hub_*.json` 实时获取多模型池（Gemini / Claude & GPT 的 5h 与 7天桶）及活跃会话列表，支持一键前置跳转对应 IDE 窗口。
-- **DSH (DeepSeek)**：读取 `~/.dsh/.dshw-usage.json` 监控实时账户余额与消费上限告警。
+**账本。** 从本机日志统计每天、每个项目、每个模型的 Token，并按公开 API 单价折算费用。这是用来比较轻重的估值，不是账单。
 
-### 3. 跨 Agent 协作黑板与按需唤醒（协作室）
-- **标准 MCP Server (`scripts/mcp-server.mjs`)**：内置本地 HTTP + Stdio MCP Server（兼容 `2025-03-26` 与 `2024-11-05` 协议握手），向 Claude / Codex / Antigravity 统一暴露协作工具：
-  - `quota_read_summary`
-  - `board_read_messages` / `board_post_message` / `board_share_context`
-  - `board_acquire_write_lock` / `board_release_write_lock`
-- **三重安全防线**：
-  - **默认只读参谋**：未勾选「允许改代码」时仅以只读计划/审查模式唤醒。
-  - **目录写互斥锁**：同工作区同一时间仅允许一个 Agent 持有写锁（10 分钟 TTL 防死锁，支持面板一键强制解锁）。
-  - **密钥自动脱敏 + 2 轮熔断 + 一键急停**：发送前自动剥离 API Key / Token，自动对话超过 2 轮自动熔断等待人工放行。
+**接线。** 一次把 MCP 服务写进三家各自的配置，随时开关。接入后，Agent 之间可以查额度、留言、互相请教。
 
-### 4. 三端无损配置托管与 MCP 统一开关
-- **一键安全挂载与无损还原**：挂载前自动生成原配置 SHA-256 备份，并在 Codex `config.toml` 中链式保留原有 `notify` 钩子；随时可一键 100% 还原。
-- **MCP 统一开关面板**：集中查看、一键启停 Claude / Codex / Antigravity 的 MCP 服务；停用时无损暂存参数与环境变量，重新开启即刻恢复，并支持「一处录入、三端 TOML/JSON 自动同步」。
+![接线](docs/screenshots/wiring.png)
 
-### 5. 开发者生产力工具集
-- **快捷启动与 Prompt 库**：按最近工作区一键启动 Claude / Codex / Antigravity，管理常用 Prompt 模板并直发协作室。
-- **Git 变更速览**：查看分支、未提交改动统计（`diff --stat`）与文件列表，一键打包 Git Diff 送交指定 Agent 审查。
-- **代理与网络健康度**：读取 Windows 系统代理状态并实测 Anthropic / OpenAI / Google TLS 握手延迟。
-- **灵活定制**：浅色 / 深色 / 跟随系统三态主题、`0.7x–1.8x` 界面缩放、4 个 Agent 独立显示开关以及模块化页签排序。
+## 安装
 
----
+需要 Windows 10/11 x64。从 [Releases](../../releases) 下载便携版双击即可；如果那里还没有 1.0.0，请按下面的步骤自己打包。「接线」里的接入功能需要本机装有 Node.js 20 或更高版本。
 
-## 下载与使用 Quick Start
-
-### 方式一：直接下载便携版 `.exe`（推荐）
-1. 前往本仓库 [Releases](../../releases) 页面下载 `Agent-Flyout-0.1.0-Portable.exe`。
-2. 无需安装 Node.js 或任何运行时，双击即可启动并驻留系统托盘。
-
-> **提示**：如果你是从源码自行构建了 `release/win-unpacked/` 免解压目录版，请勿将 `win-unpacked/Agent Flyout.exe` 单独复制到桌面（它需要同级 `icudtl.dat` 与 `resources/`）；桌面使用请直接放单文件 `Portable.exe` 或右键创建快捷方式。
-
-### 方式二：从源码运行与打包
-
-**环境要求**：Windows 10/11 (x64)、Node.js >= 20、pnpm >= 9（无需任何 C++ / Rust / Python 编译工具链）。
+从 0.1 升级会沿用原来的设置和协作记录，数据仍在 `~/.agent-flyout`。升级后请到「接线」里点一次「修复」，更新接入脚本。
 
 ```powershell
-# 1. 安装依赖
 pnpm install
-
-# 2. 运行全部单元测试（Vitest）
-pnpm test
-
-# 3. 构建主进程与渲染进程并直接运行
 pnpm build
 pnpm start
+```
 
-# 4. 或静默重启桌面悬浮窗（自动结束旧开发进程）
-wscript.exe launch-silent.vbs
+打包成 `release/Agent-Flyout-1.0.0-Portable.exe`：
 
-# 5. 打包生成 release/Agent-Flyout-0.1.0-Portable.exe 与 release/win-unpacked/
+```powershell
 pnpm run package:win
 ```
 
----
+想先看看效果，用一套虚构的数据运行（不读取你的账号和配置）：
 
-## 全局快捷键 Shortcuts
-
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Alt + Shift + A` | 展开 / 收起主面板 |
-| `Alt + Shift + X` | 开启 / 关闭鼠标穿透模式 |
-| 胶囊左键单击 / 拖拽 | 单击（位移 `< 3px`）展开面板；拖拽移动或靠边停靠 |
-| 胶囊 / 托盘右键 | 快捷菜单（刷新额度、鼠标穿透、图钉常开、贴边开关、退出） |
-
----
-
-## 项目结构 Structure
-
-```text
-agent-flyout/
-├── build/                      # 应用图标资源 (icon.ico)
-├── docs/screenshots/           # 文档展示截图
-├── scripts/
-│   ├── win32-bridge.ps1        # 常驻 Win32 桥接守护脚本 (WS_POPUP / 全屏检测 / 窗口前置)
-│   ├── mcp-server.mjs          # 标准 Stdio MCP Server
-│   ├── hook-relay.mjs          # Codex / Claude Hook 状态中继
-│   ├── gen-icon.ps1            # 256x256 RGBA 图标生成脚本
-│   └── e2e-electron-check.mjs  # Electron 无头自检与抗锯齿边缘验证脚本
-├── src/
-│   ├── main/                   # Electron 主进程（采集器、SQLite/JSON 存储、MCP Hub、窗口管理）
-│   ├── renderer/               # React 19 + Vite UI（胶囊、主面板、设置抽屉与 6 大模块）
-│   └── shared/                 # 共享类型、定价换算、双环算法、脱敏器与窗口几何计算
-└── tests/                      # Vitest 单元测试与 E2E 测试套件
+```powershell
+pnpm demo
 ```
 
----
+## 快捷键
 
-## 许可 License
+| 按键 | 作用 |
+| --- | --- |
+| `Alt+Shift+A` | 打开或收起主面板 |
+| `Alt+Shift+D` | 派个新任务 |
+| `Alt+Shift+X` | 切换鼠标穿透 |
+| `Ctrl+K` | 命令面板 |
+| `Ctrl+1` 到 `Ctrl+5` | 切换页面 |
 
-[MIT](./LICENSE)
+悬浮条可以拖到任何位置。拖到屏幕左、右或上边缘会折叠成几根油管，鼠标移上去就展开。
+
+## 数字从哪来
+
+| Agent | 额度 | 用量 |
+| --- | --- | --- |
+| Claude | Anthropic 用量接口，使用本机 Claude Code 的登录；读不到时按本机日志估算，并标明「估算」 | `~/.claude/projects` |
+| Codex | `codex app-server`，或会话日志里最近一次的限额 | `~/.codex/sessions` |
+| Antigravity | 本机 Antigravity 守护进程 | `~/.gemini/antigravity` |
+| DSH | `~/.dsh/.dshw-usage.json`，默认不显示 | 同左 |
+
+查询失败时保留上一次的官方读数并标明「旧读数」，不会悄悄换成估算值。
+
+## 安全
+
+- **默认只读。** 只有选了「可以改文件」并指定目录，Agent 才能写，期间该目录会被锁住。
+- **密钥不外传。** 任务和 Diff 在保存和发送之前，会先去掉能识别出的 API Key、令牌和私钥。这是按格式识别的，不能保证找到每一种。
+- **自动对话有上限。** Agent 之间来回两轮就暂停，等你放行。轮数由应用计算，Agent 改不了。
+- **不破坏配置。** 改动前自动备份；配置文件解析不了时拒绝写入；Codex 原有的 `notify` 程序照常调用。
+- **令牌加密保存。** 手动填写的 Claude 令牌由系统加密，界面进程拿不到原文。
+- 协作服务只监听 `127.0.0.1`，每次启动更换访问令牌。
+
+## 开发
+
+```powershell
+pnpm test
+pnpm test:e2e
+```
+
+`pnpm test` 是单元与集成测试。`pnpm test:e2e` 启动真实的 Electron，在虚构数据上点一遍界面，先要 `pnpm build`。没有显示器的 Linux 上在前面加 `xvfb-run -a`。
+
+```text
+src/shared      类型、续航推算、推荐、定价、IPC 契约（主进程与界面共用，无依赖）
+src/main
+  telemetry     额度来源、日志索引、用量账本、会话
+  collab        任务引擎、协作板、写锁、本机 HTTP 服务
+  integrations  三家配置文件的读写、接入、Git
+  app           窗口、托盘、IPC、Win32 桥
+src/renderer
+  strip         悬浮条
+  deck          主面板
+scripts         接入到 Agent 里的 MCP 与 hook 脚本、Win32 桥、演示与检查
+```
+
+## 许可
+
+[MIT](./LICENSE)。界面字体 Archivo 使用 SIL Open Font License 1.1。
